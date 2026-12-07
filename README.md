@@ -36,6 +36,7 @@ Download All 默认选择“新包构建版”，也可选择保留链上地址�
 - 展示模块、结构体、公开函数和内部函数
 - 重建函数调用、常量、分支、循环、局部值、字段读写和结构体构造，失败时保留链上反汇编
 - 下载 `.move` 与 `.mv.disasm`
+- 多个父包请求同一原始包的不同版本时，按链上 linkage 的 `originalId` 选择当前依赖图明确请求的最高版本，并校验对应发布对象的地址、版本和模块哈希。审计版和新包版的 `manifest.json` 均保留各父包声明和实际选用的地址、版本，便于核查历史调用。
 - Download All 导出 Move.toml、主包 sources/、dependencies/<包地址>/ 下各依赖的 Move.toml 与 sources/，并附字节码哈希和版本清单。依赖不能混入根包 sources/，否则改变包归属。
 - `0x1`～`0x8` 按地址跳过反编译。两种导出的根包和依赖都使用 `manifest.json` 中记录的官方 Sui v1.84.0 构建框架提交来解析 `std`、`sui` 和所需的 `sui_system`。清单另存链上 linkage 版本，历史框架实现仍需独立核对。
 - Rust Vercel Function 主反编译器，完整反编译采用 fail-closed 准入

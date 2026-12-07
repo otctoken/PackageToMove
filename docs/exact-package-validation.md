@@ -101,6 +101,9 @@ sui move build --path <new-directory> --silence-warnings
 
 The archive keeps each dependency a separate local package. Root framework
 linkage wins over older child framework linkage, with both versions recorded.
-Non-framework conflicting versions or incomplete dependencies reject export.
+Dependencies outside the excluded framework range resolve to the highest requested
+version in each on-chain original package lineage. The manifest retains the declared
+and selected publication IDs and versions for each edge. Missing selected bytecode,
+ambiguous publication identities and incomplete dependencies reject export.
 The manifest explicitly marks build and semantic equivalence as unverified.
 Do not use instruction counts or a bytecode-verifier badge as an audit conclusion.

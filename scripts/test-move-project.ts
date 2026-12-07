@@ -137,6 +137,25 @@ assert.throws(()=>projectPackages(result,id(1)), /跳过/);
 root.dependencyVersions = {[dep.id]: "2"};
 assert.throws(()=>projectPackages(result,root.id), /版本冲突/);
 delete root.dependencyVersions;
+{
+  const older = id(80);
+  const main = {...root, dependencyVersions:{[shared.id]:"10"}, dependencyOriginalIds:{[shared.id]:shared.id}};
+  const parent = {...dep, dependencies:[older], dependencyVersions:{[older]:"6"}, dependencyOriginalIds:{[older]:shared.id}};
+  const selected = [main,parent,{...shared,version:"10"}];
+  for (const mode of ["audit","new-package"] as const) {
+    const files = moveProjectFiles("mainnet",selected,sources,metadata,mode);
+    const depsToml = files[`dependencies/${parent.id}/Move.toml`];
+    assert(depsToml.includes(`local = "../${shared.id}"`));
+    assert(!depsToml.includes(older));
+    const manifest = JSON.parse(files["manifest.json"]);
+    const entry = manifest.packages.find((p:{packageId:string})=>p.packageId===parent.id);
+    assert.equal(entry.declaredDependencyVersions[older],"6");
+    assert.equal(entry.resolvedDependencyIds[older],shared.id);
+    assert.equal(entry.resolvedDependencyVersions[older],"10");
+  }
+  const wrong = {...main,dependencyOriginalIds:{[shared.id]:id(90)}};
+  assert.throws(()=>moveProjectFiles("mainnet",[wrong,{...parent,dependencyOriginalIds:{[older]:id(90)}},selected[2]],sources,metadata),/原始地址/);
+}
 Object.assign(metadata[`${dep.id}::same_name`], {fallback: true});
 assert.throws(()=>moveProjectFiles("mainnet",selected,sources,metadata), /未验证模块/);
 metadata[`${dep.id}::same_name`].fallback = false;

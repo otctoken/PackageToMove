@@ -2,13 +2,51 @@ import assert from 'node:assert/strict';
 import { analyzeInPages } from '../lib/analyze-client';
 import { postJsonResponse, readJsonResponse } from '../lib/http-json';
 import { projectPackages } from '../lib/move-project';
+import { resolveDependencies } from '../lib/dependency-resolution';
+import type { PackageResult } from '../lib/types';
 
 const id = (n: number) => `0x${n.toString(16).padStart(64, '0')}`;
 const root = id(32), dep = id(33);
 const mod = (name: string) => ({ name, source: '// disassembly', disassembly: 'bytecode',
   bytecodeSha256: 'a'.repeat(64), functionCount: 1, structCount: 0 });
 const realFetch = globalThis.fetch;
+async function highestVersionTests() {
+  const bridge = id(11), parent = id(35), old = id(36), latest = id(37), origin = id(38), obsolete = id(39);
+  const pkg = (address: string, version: string, edges: [string, string, string][] = []): PackageResult => ({
+    id: address, shortId: address, version, depth: 0, status: 'ok', digest: address + version, modules: [mod('m')],
+    dependencies: edges.map(([target]) => target),
+    dependencyVersions: Object.fromEntries(edges.map(([target, v]) => [target,v])),
+    dependencyOriginalIds: Object.fromEntries(edges.map(([target,,family]) => [target,family])),
+  });
+  for (const reversed of [false,true]) {
+    const edges: [string,string,string][] = [[bridge,'6',bridge], [old,'9',origin], [parent,'1',parent]];
+    const rootPkg = pkg(root,'1',reversed ? edges.reverse() : edges);
+    const parentPkg = pkg(parent,'1',[[bridge,'8',bridge],[latest,'10',origin]]);
+    const calls: string[] = [];
+    const load = async (address: string, _depth: number, v?: string) => {
+      calls.push(address + '@' + v);
+      if (address === root) return rootPkg;
+      if (address === parent) return parentPkg;
+      if (address === bridge && v === '6') return pkg(bridge,'6',[[obsolete,'1',obsolete]]);
+      return pkg(address,v!);
+    };
+    const graph = await resolveDependencies(root,'mainnet',load,1);
+    assert.deepEqual(graph.warnings,[]);
+    const selected = projectPackages(graph,root);
+    assert.deepEqual(selected.map(p=>p.id).sort(),[root,parent,bridge,latest].sort());
+    assert.equal(selected.find(p=>p.id===bridge)?.version,'8');
+    assert.equal(selected.find(p=>p.id===latest)?.version,'10');
+    assert(calls.includes(bridge+'@8'));
+    if (!reversed) assert(calls.includes(bridge+'@6'), 'Must replace an already fetched lower version');
+    assert(!selected.some(p=>p.id===obsolete));
+    await assert.rejects(resolveDependencies(root,'mainnet',async (address,depth,v) =>
+      address===bridge && v==='8' ? pkg(bridge,'6') : load(address,depth,v),2), /版本不匹配/);
+    parentPkg.dependencyVersions![latest]='9';
+    await assert.rejects(resolveDependencies(root,'mainnet',load,2), /歧义/);
+  }
+}
 async function tests() {
+  await highestVersionTests();
   await assert.rejects(readJsonResponse(new Response('An error occurred FUNCTION_INVOCATION_TIMEOUT', { status: 504 }), '分析'), /超时.*504/);
   await assert.rejects(readJsonResponse(new Response('An error occurred FUNCTION_RESPONSE_PAYLOAD_TOO_LARGE', { status: 500 }), '分析'), /大小限制.*500/);
   await assert.rejects(readJsonResponse(new Response('<html>gateway</html>', { status: 502 }), '分析'), /非 JSON.*502/);

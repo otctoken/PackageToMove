@@ -268,8 +268,9 @@ export default function Home() {
     filteredModules[0];
   const sourceKey =
     activePackage && module ? `${activePackage.id}::${module.name}` : "";
-  const fullSource = sourceKey ? fullSources[sourceKey] : undefined;
-  const sourceMetadata = sourceKey ? decompileMetadata[sourceKey] : undefined;
+  const cachedMetadata = sourceKey ? decompileMetadata[sourceKey] : undefined;
+  const sourceMetadata = cachedMetadata?.verification.bytecodeSha256 === module?.bytecodeSha256 ? cachedMetadata : undefined;
+  const fullSource = sourceMetadata ? fullSources[sourceKey] : undefined;
   const visibleCode =
     activeTab === "source"
       ? fullSource ?? module?.source ?? ""
@@ -411,19 +412,31 @@ export default function Home() {
 
     const selectedPackage = activePackage;
     let packages: PackageResult[];
+    setBatchDownloading(true);
     try {
-      packages = projectPackages(result, selectedPackage.id);
+      try {
+        packages = projectPackages(result, selectedPackage.id);
+      } catch (cause) {
+        if (selectedPackage.id === result.rootPackage || !selectedPackage.version) throw cause;
+        // A subproject can require an older publication that was never loaded
+        // for the full graph. Resolve its own closure at its selected root version.
+        const scoped = await analyzeInPages(selectedPackage.id, result.network, {
+          rootVersion: selectedPackage.version, signal: analysisController.current?.signal,
+        });
+        packages = projectPackages(scoped, selectedPackage.id);
+      }
     } catch (cause) {
+      setBatchDownloading(false);
       setBatchDownloadError(cause instanceof Error ? cause.message : "依赖不完整");
       return;
     }
     const modules = packages.flatMap((pkg) => pkg.modules.map((m) => ({ ...m, packageId: pkg.id, packageVersion: pkg.version })));
     if (!modules.length) {
+      setBatchDownloading(false);
       setBatchDownloadError("当前 Package 没有可下载的模块。");
       return;
     }
 
-    setBatchDownloading(true);
     setBatchDownloadError("");
     setBatchDownloadProgress({ completed: 0, total: modules.length });
 

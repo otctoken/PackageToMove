@@ -1,5 +1,6 @@
 import type { AnalyzeResult, DecompileMetadata, PackageResult } from "./types";
-import { buildFramework, frameworkDependency, skipSystemDecompilation } from "./system-addresses";
+import { planDependencies } from "./dependency-resolution";
+import { buildFramework, frameworkDependency, frameworkPackageName, skipSystemDecompilation } from "./system-addresses";
 import { relocateMove, rootModuleIdentities } from "./relocate-move";
 import { projectVerifier } from "./project-verifier";
 import { adaptFriendSyntax } from "./friend-compatibility";
@@ -10,37 +11,29 @@ export type ExportMode = "audit" | "new-package";
 const packageName = (id: string) => /^0x0*1$/.test(id) ? "MoveStdlib" :
   /^0x0*2$/.test(id) ? "Sui" : `Package_${id.slice(2)}`;
 
-/** Only the selected package's transitive dependencies belong in this export. */
-export function projectPackages(result: AnalyzeResult, rootId: string): PackageResult[] {
+function buildSelection(available: PackageResult[], rootId: string) {
   if (skipSystemDecompilation(rootId)) throw new Error("0x1～0x8 系统地址已跳过反编译，不导出源码项目");
-  const byId = new Map(result.packages.map((p) => [p.id, p]));
-  const seen = new Set<string>();
-  const output: PackageResult[] = [];
-  function visit(id: string) {
-    if (skipSystemDecompilation(id)) return;
-    if (seen.has(id)) return;
-    seen.add(id);
-    const pkg = byId.get(id);
-    if (!pkg || pkg.status !== "ok" || !pkg.modules.length) {
-      throw new Error(`依赖包 ${id} 不完整，无法导出完整 Move 项目`);
+  const byId = new Map(available.map(p => [p.id, p]));
+  const { wanted, choices, truncated } = planDependencies(rootId, id => byId.get(id));
+  if (truncated) throw new Error("依赖图超过限制，无法导出完整 Move 项目");
+  const packages: PackageResult[] = [];
+  for (const target of wanted.values()) {
+    if (skipSystemDecompilation(target.id)) continue;
+    const pkg = byId.get(target.id);
+    if (!pkg || pkg.status !== "ok" || !pkg.modules.length) throw new Error(`依赖包 ${target.id} 不完整，无法导出完整 Move 项目`);
+    if (target.version && pkg.version !== target.version) {
+      throw new Error(`依赖 ${target.id} 版本冲突：最高请求版本为 ${target.version}，实际读取 ${pkg.version ?? "未知"}`);
     }
     if (pkg.chainId && byId.get(rootId)?.chainId && pkg.chainId !== byId.get(rootId)?.chainId) {
-      throw new Error(`依赖 ${id} 链标识不匹配`);
+      throw new Error(`依赖 ${target.id} 链标识不匹配`);
     }
-    output.push(pkg);
-    for (const dep of pkg.dependencies) {
-      if (skipSystemDecompilation(dep)) continue;
-      const declared = pkg.dependencyVersions?.[dep];
-      const resolved = byId.get(dep)?.version;
-      // Never silently substitute conflicting ordinary packages.
-      if (declared && declared !== resolved) {
-        throw new Error(`依赖 ${dep} 版本冲突：需要 ${declared}，解析为 ${resolved ?? "未知"}`);
-      }
-      visit(dep);
-    }
+    packages.push(pkg);
   }
-  visit(rootId);
-  return output;
+  return { packages, choices };
+}
+
+export function projectPackages(result: AnalyzeResult, rootId: string): PackageResult[] {
+  return buildSelection(result.packages, rootId).packages;
 }
 
 export function moveProjectFiles(
@@ -51,6 +44,8 @@ export function moveProjectFiles(
   mode: ExportMode = "audit",
 ) {
   if (!packages.length) throw new Error("没有可导出的包");
+  const selection = buildSelection(packages, packages[0].id);
+  packages = selection.packages;
   if (!["mainnet", "testnet", "devnet"].includes(network)) throw new Error("Invalid network");
   const root = packages[0];
   const newPackage = mode === "new-package";
@@ -58,9 +53,15 @@ export function moveProjectFiles(
     [m.name, sources[`${root.id}::${m.name}`] ?? ""]))) : new Set<string>();
   const files: Record<string, string> = {};
   const manifest: unknown[] = [];
-  const ids = new Set(packages.map((p) => p.id));
+  const expectedOrigins = new Map<string, string>();
+  for (const p of packages) for (const origin of Object.values(p.dependencyOriginalIds ?? {})) {
+    const selected = selection.choices.get(origin);
+    if (selected) expectedOrigins.set(selected.id, origin);
+  }
   for (const pkg of packages) {
-    if (skipSystemDecompilation(pkg.id)) throw new Error("系统地址不应加入反编译任务");
+    if (skipSystemDecompilation(pkg.id)) {
+      throw new Error("系统依赖不应加入反编译任务");
+    }
     if (!/^0x[0-9a-f]{64}$/.test(pkg.id)) throw new Error("Invalid package path");
     const prefix = pkg.id === root.id ? "" : `dependencies/${pkg.id}/`;
     // Prefer 2024 when the original call graph can regenerate the *entire*
@@ -84,11 +85,11 @@ export function moveProjectFiles(
     const preserveFriends = needsExplicitFriends
       && pkg.modules.every(m => Boolean(metadata[`${pkg.id}::${m.name}`]?.legacySource));
     const edition = preserveFriends ? 'legacy' : '2024';
-    const deps = pkg.dependencies.flatMap((id) => {
-      if (skipSystemDecompilation(id)) {
-        return /^0x0*3$/i.test(id) ? [frameworkDependency("sui_system")] : [];
-      }
-      if (!ids.has(id)) throw new Error(`Missing dependency ${id}`);
+    const resolvedId = (id: string) => selection.choices.get(pkg.dependencyOriginalIds?.[id] ?? id)!.id;
+    const deps = [...new Set(pkg.dependencies.map(resolvedId))].flatMap((id) => {
+      const name = frameworkPackageName(id);
+      if (name) return name === "std" || name === "sui" ? [] : [frameworkDependency(name)];
+      if (skipSystemDecompilation(id)) return [];
       const path = pkg.id === root.id ? `dependencies/${id}` :
         id === root.id ? "../.." : `../${id}`;
       // Local dependencies use exactly their declared package name. The Move
@@ -147,6 +148,8 @@ export function moveProjectFiles(
     });
     if (moduleAddresses.size !== 1) throw new Error(`包 ${pkg.id} 的原始模块地址不唯一，无法确定发布依赖身份`);
     const originalId = [...moduleAddresses][0];
+    const expected = expectedOrigins.get(pkg.id);
+    if (expected && expected !== originalId) throw new Error(`依赖 ${pkg.id} 字节码原始地址与 linkage 不一致`);
     // Live chain identity is preferred (required for resetting devnets). The
     // stable official IDs keep older saved mainnet/testnet analyses usable.
     const chainId = pkg.chainId ?? ({mainnet:'35834a8a',testnet:'4c78adac'} as Record<string,string>)[network];
@@ -165,10 +168,12 @@ export function moveProjectFiles(
       dependencies: pkg.dependencies, declaredDependencyVersions: pkg.dependencyVersions,
       skippedSystemDependencies: pkg.dependencies.filter(skipSystemDecompilation).map(id => ({
         id, declaredVersion: pkg.dependencyVersions?.[id] ?? null,
-        buildResolution: /^0x0*[123]$/i.test(id) ? "pinned-framework" : "excluded-address-not-a-configured-package",
+        buildResolution: frameworkPackageName(id) ? "pinned-framework" : "excluded-address-not-a-configured-package",
       })),
+      declaredDependencyOriginalIds: pkg.dependencyOriginalIds,
+      resolvedDependencyIds: Object.fromEntries(pkg.dependencies.map(id => [id, resolvedId(id)])),
       resolvedDependencyVersions: Object.fromEntries(pkg.dependencies.map((id) =>
-        [id, packages.find((p) => p.id === id)?.version])), modules });
+        [id, packages.find((p) => p.id === resolvedId(id))?.version])), modules });
   }
   files["manifest.json"] = JSON.stringify({ network, rootPackage: root.id,
     exportMode: mode,
@@ -176,7 +181,7 @@ export function moveProjectFiles(
     relocation: newPackage ? {alias:packageName(root.id), originalModules:[...rootIdentities],
       addressLiteralsPreserved:true, dependencyAddressesPreserved:true} : null,
     publishVerified: false, businessTestsVerified: false,
-    packageResolution: "exact-immutable-object-v1", generatedAt: new Date().toISOString(),
+    packageResolution: "highest-requested-version-per-original-id-v1", generatedAt: new Date().toISOString(),
     systemDependencyPolicy: "pinned-official-build-framework", buildFramework,
     buildVerified: false, semanticEquivalenceVerified: false, packages: manifest }, null, 2);
   files["README.md"] = `# Reconstructed Move project
@@ -215,7 +220,10 @@ Addresses 0x1 through 0x8 are excluded from decompilation. The build pins std,
 sui and any sui_system dependency to the official ${buildFramework.release}
 framework commit ${buildFramework.revision}. 0x5..0x8 are
 objects, not packages. No package mapping is invented for 0x4.
-The original linkage versions remain in manifest.json. Toolchain-resolved
+For each remaining dependency lineage the build uses the highest version requested
+in this project's linkage graph. Each parent records both its declared and resolved
+dependency versions in manifest.json. Read those fields when auditing a historical call.
+Toolchain-resolved
 framework sources are NOT asserted to match those historical versions. Retain
 the generated Move.lock and verify dependency compatibility before deployment.
 

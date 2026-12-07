@@ -1,3 +1,4 @@
+import { resolveDependencies, highestVersion } from "./dependency-resolution";
 import { AnalyzeResult, Network, PackageResult } from "@/lib/types";
 import { decompileModule } from "@/lib/decompiler";
 import { createHash } from "node:crypto";
@@ -211,6 +212,18 @@ async function fetchPackage(
     });
 
   const dependencies = dependenciesFromLinkage(graphData.linkage, id);
+  const dependencyVersions: Record<string, string> = {};
+  const dependencyOriginalIds: Record<string, string> = {};
+  for (const edge of graphData.linkage) {
+    const dep = normalizePackageId(edge.upgradedId);
+    const origin = normalizePackageId(edge.originalId);
+    if (dependencyOriginalIds[dep] && dependencyOriginalIds[dep] !== origin) throw new Error(`依赖 ${dep} 原始包身份不一致`);
+    dependencyOriginalIds[dep] = origin;
+    const version = String(edge.version);
+    // Historical framework linkage can use the zero sentinel.
+    if (skipSystemDecompilation(dep) && version === "0") dependencyVersions[dep] ??= version;
+    else dependencyVersions[dep] = highestVersion(dependencyVersions[dep], version)!;
+  }
 
   return {
     id,
@@ -220,7 +233,7 @@ async function fetchPackage(
     digest: graphData.digest,
     modules,
     dependencies,
-    dependencyVersions: Object.fromEntries(graphData.linkage.map((e) => [normalizePackageId(e.upgradedId), String(e.version)])),
+    dependencyVersions, dependencyOriginalIds,
     depth,
     status: "ok",
     ...(options.singlePage ? { nextCursor: graphData.nextCursor } : {}),
@@ -246,75 +259,12 @@ export async function analyzePackage(
   input: string,
   network: Network,
 ): Promise<AnalyzeResult> {
-  const started = Date.now();
-  const rootPackage = normalizePackageId(input);
-  const seen = new Set<string>([rootPackage]);
-  const packages: PackageResult[] = [];
-  const warnings: string[] = [];
-  let queue: Array<{ id: string; depth: number; version?: string }> = [{ id: rootPackage, depth: 0 }];
-  const versions = new Map<string, string>();
-  const maxPackages = 120;
-  let truncated = false;
-
-  while (queue.length) {
-    const batch = queue.splice(0, 8);
-    const results = await Promise.all(
-      batch.map(({ id, depth, version }): Promise<PackageResult> =>
-        skipSystemDecompilation(id) ? Promise.resolve({
-          id, shortId: shortId(id), depth, version: version ?? null,
-          digest: null, modules: [], dependencies: [], status: "ok",
-          decompilationSkipped: true,
-        }) : fetchPackage(network, id, depth, version)),
-    );
-    for (const result of results) {
-      packages.push(result);
-      if (result.warning) warnings.push(`${result.shortId}: ${result.warning}`);
-      for (const dependency of result.dependencies) {
-        const version = result.dependencyVersions?.[dependency];
-        // Skipped system dependencies are metadata only. No traversal into
-        // framework linkage, historical version fetch, or decompiler call.
-        if (skipSystemDecompilation(dependency)) {
-          if (!seen.has(dependency)) {
-            seen.add(dependency);
-            queue.push({id: dependency, depth: result.depth + 1, version});
-          }
-          continue;
-        }
-        if (version && versions.has(dependency) && versions.get(dependency) !== version) {
-          warnings.push(`依赖 ${dependency} 存在版本冲突；保留首次解析版本 ${versions.get(dependency)}，请求版本 ${version}`);
-          continue;
-        }
-        if (version) versions.set(dependency, version);
-        if (seen.has(dependency)) continue;
-        if (seen.size >= maxPackages) {
-          truncated = true;
-          continue;
-        }
-        seen.add(dependency);
-        queue.push({ id: dependency, depth: result.depth + 1, version });
-      }
+  const root = normalizePackageId(input);
+  return resolveDependencies(root, network, async (id, depth, version) => {
+    if (skipSystemDecompilation(id)) {
+      return { id, shortId: shortId(id), depth, version: null, digest: null,
+        modules: [], dependencies: [], status: "ok", decompilationSkipped: true };
     }
-  }
-
-  const root = packages.find((pkg) => pkg.id === rootPackage);
-  if (!root || root.status === "unavailable") {
-    throw new Error(root?.warning ?? "无法读取该 Package");
-  }
-
-  return {
-    network,
-    rootPackage,
-    packages: packages.sort((a, b) => a.depth - b.depth || a.id.localeCompare(b.id)),
-    stats: {
-      packageCount: packages.length,
-      moduleCount: packages.reduce((n, pkg) => n + pkg.modules.length, 0),
-      functionCount: packages.reduce(
-        (n, pkg) => n + pkg.modules.reduce((m, mod) => m + mod.functionCount, 0),
-        0,
-      ),
-      elapsedMs: Date.now() - started,
-      truncated,
-    },
-    warnings,
-  };
+    return fetchPackage(network, id, depth, version);
+  }, 8);
 }

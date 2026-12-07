@@ -8,6 +8,7 @@ import {dirname, join, resolve} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {moveProjectFiles} from '../lib/move-project';
+import {skipSystemDecompilation} from '../lib/system-addresses';
 import type {DecompileMetadata, PackageResult} from '../lib/types';
 
 const fixturePath=process.argv[2];
@@ -17,7 +18,7 @@ const network=fixture.network ?? 'mainnet';
 assert(['mainnet','testnet','devnet'].includes(network),'Unsupported fixture network');
 assert(p.modules.nodes.length>0,'Empty fixture');
 for(const dependency of p.linkage) {
-  assert(BigInt(dependency.upgradedId)>BigInt(0) && BigInt(dependency.upgradedId)<=BigInt(8),
+  assert(skipSystemDecompilation(dependency.upgradedId),
     'This runner requires a complete standalone package; use the multi-package runner for ordinary dependencies');
 }
 mkdirSync('.research',{recursive:true});
