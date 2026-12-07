@@ -6,7 +6,7 @@
 //! branch layout, total boolean complements and identical constant encodings are
 //! abstracted. Gas, dependency implementation and VM resource limits are outside
 //! this model. Unsupported instructions or a state budget produce Unverified.
-//! Pure struct Pack is a typed value tree (no user constructors/destructors).
+//! Struct and enum constructors retain their type and ordered field values.
 use move_binary_format::{
     file_format::JumpTableInner,
     normalized::{Bytecode as B, Function, RcIdentifier, Type},
@@ -229,6 +229,14 @@ fn advance(s: &mut State, f: &Function<RcIdentifier>) -> Result<Stop, String> {
                 // Allocation costs/VM limits are outside this model.
                 let args = s.args(p.struct_.fields.0.len())?;
                 s.stack.push(V::Expr(format!("{op:?}"), args));
+                continue;
+            }
+            B::PackVariant(v) => {
+                // Both VM encodings normalize to VariantRef. Its enum definition
+                // includes the ordered tag table, and its instantiation identifies
+                // the type arguments. pop_n_operands preserves field order.
+                let fields = s.args(v.variant.fields.0.len())?;
+                s.stack.push(V::Expr(format!("{op:?}"), fields));
                 continue;
             }
             B::VecPack(p) if p.1 == 0 => {
@@ -899,11 +907,7 @@ mod tests {
         check(direct, dispatch(I::CopyLoc(0)), false);
     }
 
-    fn enum_reference_module(
-        redundant_unpack: bool,
-        second_field: bool,
-        swap_tags: bool,
-    ) -> ff::CompiledModule {
+    fn enum_with_pair_variant() -> ff::CompiledModule {
         let mut m = ff::basic_test_module_with_enum();
         let mut ident = |name: &str| {
             let i = ff::IdentifierIndex(m.identifiers.len() as u16);
@@ -930,6 +934,15 @@ mod tests {
             enum_def: ff::EnumDefinitionIndex(0),
             variant: 1,
         });
+        m
+    }
+
+    fn enum_reference_module(
+        redundant_unpack: bool,
+        second_field: bool,
+        swap_tags: bool,
+    ) -> ff::CompiledModule {
+        let mut m = enum_with_pair_variant();
         let parameter = ff::SignatureIndex(m.signatures.len() as u16);
         m.signatures
             .push(ff::Signature(vec![T::Reference(Box::new(T::Datatype(
@@ -995,6 +1008,79 @@ mod tests {
             false,
         );
     }
+
+    #[test]
+    fn pack_variant_preserves_tag_and_field_values_in_order() {
+        let constructor = |code| {
+            let mut m = enum_with_pair_variant();
+            m.function_handles[0].return_ = ff::SignatureIndex(m.signatures.len() as u16);
+            m.signatures
+                .push(ff::Signature(vec![T::Datatype(ff::DatatypeHandleIndex(1))]));
+            m.function_defs[0].code.as_mut().unwrap().code = code;
+            move_bytecode_verifier::verify_module_unmetered(&m).unwrap();
+            m
+        };
+        let empty = I::PackVariant(ff::VariantHandleIndex(0));
+        let pair = I::PackVariant(ff::VariantHandleIndex(1));
+        let unit = constructor(vec![empty.clone(), I::Ret]);
+        check(unit.clone(), constructor(vec![I::Nop, empty, I::Ret]), true);
+        let values = |a, b| constructor(vec![I::LdU64(a), I::LdU64(b), pair.clone(), I::Ret]);
+        check(values(1, 2), values(1, 2), true);
+        check(values(1, 2), values(2, 1), false);
+        check(unit.clone(), values(1, 2), false);
+
+        // Two empty variants in the same enum differ only by the tag selected.
+        let mut left = unit;
+        left.enum_defs[0].variants[1].fields.clear();
+        let mut right = left.clone();
+        right.function_defs[0].code.as_mut().unwrap().code[0] = pair.clone();
+        move_bytecode_verifier::verify_module_unmetered(&left).unwrap();
+        move_bytecode_verifier::verify_module_unmetered(&right).unwrap();
+        check(left, right, false);
+
+        // The name and fields are identical, but the serialized tag changes.
+        let mut reordered = values(1, 2);
+        reordered.enum_defs[0].variants.swap(0, 1);
+        reordered.variant_handles[0].variant = 1;
+        reordered.variant_handles[1].variant = 0;
+        move_bytecode_verifier::verify_module_unmetered(&reordered).unwrap();
+        check(values(1, 2), reordered, false);
+    }
+
+    #[test]
+    fn pack_variant_generic_retains_even_phantom_type_arguments() {
+        let compare_markers = |type_arg| {
+            let mut m = ff::basic_test_module_with_enum();
+            m.datatype_handles[1].abilities = ff::AbilitySet::PRIMITIVES;
+            m.datatype_handles[1]
+                .type_parameters
+                .push(ff::DatatypeTyParameter {
+                    constraints: ff::AbilitySet::EMPTY,
+                    is_phantom: true,
+                });
+            m.function_handles[0].return_ = ff::SignatureIndex(m.signatures.len() as u16);
+            m.signatures.push(ff::Signature(vec![T::Bool]));
+            let type_parameters = ff::SignatureIndex(m.signatures.len() as u16);
+            m.signatures.push(ff::Signature(vec![type_arg]));
+            m.enum_def_instantiations.push(ff::EnumDefInstantiation {
+                def: ff::EnumDefinitionIndex(0),
+                type_parameters,
+            });
+            m.variant_instantiation_handles
+                .push(ff::VariantInstantiationHandle {
+                    enum_def: ff::EnumDefInstantiationIndex(0),
+                    variant: 0,
+                });
+            let pack = I::PackVariantGeneric(ff::VariantInstantiationHandleIndex(0));
+            m.function_defs[0].code.as_mut().unwrap().code =
+                vec![pack.clone(), pack, I::Eq, I::Ret];
+            move_bytecode_verifier::verify_module_unmetered(&m).unwrap();
+            m
+        };
+        check(compare_markers(T::U8), compare_markers(T::U8), true);
+        check(compare_markers(T::U8), compare_markers(T::U64), false);
+    }
+
     #[test]
     fn split_control_layout_still_matches_every_observable_operation() {
         let p = vec![T::Reference(Box::new(T::U64)), T::Bool];
