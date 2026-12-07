@@ -203,30 +203,37 @@ pub(crate) fn structure(
     flatten_sequence(&mut body);
     // Reduction bookkeeping alone cannot prove emission: a speculative body
     // may be built and subsequently discarded. Check the final tree as well.
-    fn emitted(s: &D::Structured, out: &mut HashSet<u64>) {
+    fn check_blocks(s: &D::Structured, out: &mut HashSet<u64>, incomplete: &mut HashSet<u64>) {
         use D::Structured as S;
         match s {
             S::Block(code) => {
                 out.insert(*code);
             }
-            S::Seq(items) => items.iter().for_each(|s| emitted(s, out)),
-            S::Loop(_, s) => emitted(s, out),
-            S::CondIf(_, yes, no) => {
-                emitted(yes, out);
+            S::Seq(items) => items.iter().for_each(|s| check_blocks(s, out, incomplete)),
+            S::Loop(_, s) => check_blocks(s, out, incomplete),
+            S::CondIf(guard, yes, no) => {
+                // A variant-edge atom is only a CFG fact. If it survives switch
+                // recovery there is no Move local that can supply its value.
+                incomplete.extend(
+                    guard.atoms().into_iter().filter_map(predicates::match_block_from_name),
+                );
+                check_blocks(yes, out, incomplete);
                 if let Some(no) = no.as_ref() {
-                    emitted(no, out);
+                    check_blocks(no, out, incomplete);
                 }
             }
             S::Switch(code, _, arms) => {
                 out.insert(*code);
-                arms.iter().for_each(|(_, s)| emitted(s, out));
+                arms.iter().for_each(|(_, s)| check_blocks(s, out, incomplete));
             }
-            S::SelectorMatch(_, arms) => arms.iter().for_each(|(_, s)| emitted(s, out)),
+            S::SelectorMatch(_, arms) => {
+                arms.iter().for_each(|(_, s)| check_blocks(s, out, incomplete))
+            }
             _ => {}
         }
     }
     let mut actual_blocks = HashSet::new();
-    emitted(&body, &mut actual_blocks);
+    check_blocks(&body, &mut actual_blocks, &mut unstructured);
     unstructured.extend(expected_blocks.difference(&actual_blocks).copied());
     let mut leftover: Vec<u64> = unstructured.into_iter().collect();
     leftover.sort_unstable();

@@ -102,6 +102,11 @@ pub fn match_atom_name(code: u64, variant: &str) -> Symbol {
     Symbol::from(format!("{MATCH_PREFIX}{code}_{variant}"))
 }
 
+pub fn match_block_from_name(name: Symbol) -> Option<u64> {
+    let (code, _) = name.as_str().strip_prefix(MATCH_PREFIX)?.split_once('_')?;
+    code.parse().ok()
+}
+
 /// `Atom` for the `code`'s edge taken on variant `variant`.
 pub fn match_atom(code: u64, variant: &str) -> Formula {
     atom(match_atom_name(code, variant))

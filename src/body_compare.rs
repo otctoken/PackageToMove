@@ -87,6 +87,27 @@ impl State {
             .and_then(Clone::clone)
             .ok_or_else(|| format!("Unavailable local {i}"))
     }
+    fn record_variant(&mut self, reference: V, enum_key: String, tag: String) {
+        // A switch on a direct borrow also identifies the tag of the immutable
+        // value currently in that cell. Keep the snapshot separate from the
+        // reference fact; a different input/local cannot use this proof.
+        if let V::Expr(op, args) = &reference
+            && op == "ImmRef"
+            && let [V::Cell(cell)] = args.as_slice()
+            && let Some(value) = self
+                .cell_locals
+                .get(*cell)
+                .and_then(|local| self.locals.get(*local))
+                .and_then(Option::as_ref)
+        {
+            self.variants.push((
+                V::Expr("VariantValue".into(), vec![value.clone()]),
+                enum_key.clone(),
+                tag.clone(),
+            ));
+        }
+        self.variants.push((reference, enum_key, tag));
+    }
     fn truth(&self, value: &V) -> Option<bool> {
         if let V::Lit(v) = value {
             if v == "Bool:01" {
@@ -392,6 +413,24 @@ fn advance(s: &mut State, f: &Function<RcIdentifier>) -> Result<Stop, String> {
                 });
             }
             B::Unpack(p) => (1, p.struct_.fields.0.len(), false),
+            B::UnpackVariant(p) if p.variant.fields.0.is_empty() => {
+                let args = s.args(1)?;
+                if s.variants.contains(&(
+                    V::Expr("VariantValue".into(), args.clone()),
+                    format!("{:?}", p.enum_),
+                    p.variant.name.to_string(),
+                )) {
+                    // The tag check succeeds and a fieldless variant yields no operands.
+                    continue;
+                }
+                return Ok(Stop::Op {
+                    key: format!("{op:?}"),
+                    args,
+                    outputs: 0,
+                    refs: vec![],
+                    mutates: false,
+                });
+            }
             B::UnpackVariant(p) => (1, p.variant.fields.0.len(), false),
             B::UnpackVariantMutRef(p) => {
                 return Ok(Stop::Op {
@@ -594,6 +633,50 @@ fn discard_dead_locals(s: &mut State, live: &[BTreeSet<usize>]) {
             .any(|value| contains(value, v))
     });
 }
+// A borrow whose last reference is gone cannot constrain aliasing at a later
+// borrow. Collect both states together, retaining every cell reachable from a
+// value or a saved fact; live locals already include indirect cell contents.
+fn collect_dead_cells(x: &mut State, y: &mut State) {
+    if x.cell_locals.is_empty() {
+        return;
+    }
+    let mut live = BTreeSet::new();
+    for s in [&*x, &*y] {
+        for v in s.locals.iter().flatten()
+            .chain(&s.stack)
+            .chain(s.variants.iter().map(|fact| &fact.0))
+            .chain(s.conditions.iter().map(|fact| &fact.0))
+        {
+            cells(v, &mut live);
+        }
+    }
+    if live.len() == x.cell_locals.len() {
+        return;
+    }
+    let mut ids = vec![None; x.cell_locals.len()];
+    for (new, &old) in live.iter().enumerate() {
+        ids[old] = Some(new);
+    }
+    fn rename(value: &mut V, ids: &[Option<usize>]) {
+        match value {
+            V::Cell(id) => *id = ids[*id].unwrap(),
+            V::Atom(_, deps) => deps.iter_mut().for_each(|id| *id = ids[*id].unwrap()),
+            V::Expr(_, args) => args.iter_mut().for_each(|v| rename(v, ids)),
+            V::Lit(_) => (),
+        }
+    }
+    for s in [x, y] {
+        s.cell_locals = live.iter().map(|&id| s.cell_locals[id]).collect();
+        for v in s.locals.iter_mut().flatten()
+            .chain(&mut s.stack)
+            .chain(s.variants.iter_mut().map(|fact| &mut fact.0))
+            .chain(s.conditions.iter_mut().map(|fact| &mut fact.0))
+        {
+            rename(v, &ids);
+        }
+    }
+}
+
 fn matching_memory(x: &State, y: &State, values: &[V]) -> Result<BTreeSet<usize>, String> {
     let mut pending = BTreeSet::new();
     for value in values {
@@ -656,6 +739,7 @@ pub fn compare(a: &Function<RcIdentifier>, b: &Function<RcIdentifier>) -> BodyCo
         while let Some((mut x, mut y)) = queue.pop() {
             discard_dead_locals(&mut x, &live_a);
             discard_dead_locals(&mut y, &live_b);
+            collect_dead_cells(&mut x, &mut y);
             if !seen.insert(state_key(&x, &y, &mut symbols)) {
                 continue;
             }
@@ -729,8 +813,8 @@ pub fn compare(a: &Function<RcIdentifier>, b: &Function<RcIdentifier>) -> BodyCo
                         let (mut xt, mut yt) = (x.clone(), y.clone());
                         xt.pc = t;
                         yt.pc = u;
-                        xt.variants.push((v.clone(), k.clone(), n.clone()));
-                        yt.variants.push((w.clone(), l.clone(), m));
+                        xt.record_variant(v.clone(), k.clone(), n);
+                        yt.record_variant(w.clone(), l.clone(), m);
                         queue.push((xt, yt));
                     }
                 }
@@ -1007,6 +1091,61 @@ mod tests {
             enum_reference_module(false, false, true),
             false,
         );
+    }
+
+    #[test]
+    fn fieldless_unpack_requires_the_switched_value_and_tag() {
+        let make = |unpack: Option<(u8, u16)>| {
+            let mut m = enum_with_pair_variant();
+            m.enum_defs[0].variants[1].fields.clear();
+            m.datatype_handles[1].abilities = ff::AbilitySet::PRIMITIVES;
+            let enum_ty = T::Datatype(ff::DatatypeHandleIndex(1));
+            m.function_handles[0].parameters = ff::SignatureIndex(m.signatures.len() as u16);
+            m.signatures.push(ff::Signature(vec![enum_ty.clone(), enum_ty]));
+            m.function_handles[0].return_ = ff::SignatureIndex(m.signatures.len() as u16);
+            m.signatures.push(ff::Signature(vec![T::U64]));
+            let body = m.function_defs[0].code.as_mut().unwrap();
+            body.code = vec![I::ImmBorrowLoc(0), I::VariantSwitch(ff::VariantJumpTableIndex(0))];
+            if let Some((local, tag)) = unpack {
+                body.code.extend([I::MoveLoc(local), I::UnpackVariant(ff::VariantHandleIndex(tag))]);
+            }
+            body.code.extend([I::LdU64(42), I::Ret]);
+            let second = body.code.len() as u16;
+            body.code.extend([I::LdU64(7), I::Ret]);
+            body.jump_tables = vec![ff::VariantJumpTable {
+                head_enum: ff::EnumDefinitionIndex(0),
+                jump_table: ff::JumpTableInner::Full(vec![2, second]),
+            }];
+            move_bytecode_verifier::verify_module_unmetered(&m).unwrap();
+            m
+        };
+        check(make(None), make(Some((0, 0))), true);
+        check(make(None), make(Some((0, 1))), false);
+        check(make(None), make(Some((1, 0))), false);
+    }
+
+    #[test]
+    fn collecting_expired_borrows_preserves_live_aliases_on_both_sides() {
+        let mut x = State {
+            pc: 0,
+            locals: vec![Some(V::Atom(0, vec![])), Some(V::Atom(1, vec![])), None],
+            stack: vec![V::Expr("ImmRef".into(), vec![V::Cell(2)])],
+            cell_locals: vec![2, 0, 1],
+            variants: vec![],
+            conditions: vec![],
+        };
+        let mut y = x.clone();
+        // A call result may alias the first local in either program. Here just
+        // the rebuilt stack still has it. The joint correspondence must survive.
+        y.stack.push(V::Atom(3, vec![1]));
+        collect_dead_cells(&mut x, &mut y);
+        assert_eq!(x.cell_locals, vec![0, 1]);
+        assert_eq!(y.cell_locals, x.cell_locals);
+        assert_eq!(x.stack[0], V::Expr("ImmRef".into(), vec![V::Cell(1)]));
+        assert_eq!(y.stack, vec![x.stack[0].clone(), V::Atom(3, vec![0])]);
+        assert!(matching_memory(&x, &y, &y.stack).is_ok());
+        y.locals.swap(0, 1);
+        assert!(matching_memory(&x, &y, &y.stack).is_err());
     }
 
     #[test]

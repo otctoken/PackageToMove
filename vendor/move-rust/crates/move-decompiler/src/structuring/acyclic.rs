@@ -128,7 +128,7 @@ fn structure_lexical_dag(
     entry: NodeIndex,
     unstructured: &HashSet<u64>,
 ) -> Option<(D::Structured, HashSet<u64>)> {
-    // Explicitly decline cycles, variants and multi-exit reduced regions. The
+    // Explicitly decline cycles and multi-exit reduced regions. The
     // existing NMG path handles them; no speculative emissions are committed.
     let order = region::topological_order(&proj.input)?;
     fn breaks_to(body: &D::Structured, label: NodeIndex) -> bool {
@@ -196,27 +196,37 @@ fn structure_lexical_dag(
                 return None;
             }
             let input = proj.input.get(&n)?;
-            items.push(to_structured_ast(n, proj, blocks, remaining));
+            if let D::Input::Variants(_, code, _, _) = input {
+                // Switch owns the subject block and evaluates it once.
+                remaining.remove(code);
+            } else {
+                items.push(to_structured_ast(n, proj, blocks, remaining));
+            }
             match input {
                 D::Input::Code(_, _, successor) => next = *successor,
                 D::Input::Reduced(_, successors) if successors.len() <= 1 => {
                     next = successors.first().copied()
                 }
-                D::Input::Condition(_, code, yes, no) => {
-                    // An early return/continue need not reach the join. Choose
-                    // the first common reachable node, allowing terminal arms
-                    // to finish before it. Shared real blocks are still emitted
-                    // once; overlapping non-lexical shapes fail the seen check.
-                    let yes_reach = reachable(proj, *yes, exits);
-                    let no_reach = reachable(proj, *no, exits);
+                D::Input::Condition(..) | D::Input::Variants(..) => {
+                    // Pick the first join shared by two or more arms. Other
+                    // arms can return/abort before it. The seen check below
+                    // rejects layouts that would duplicate a real block.
+                    let mut visited = HashSet::new();
+                    let mut shared = HashSet::new();
+                    for (_, target) in input.edges() {
+                        for node in reachable(proj, target, exits) {
+                            if !visited.insert(node) {
+                                shared.insert(node);
+                            }
+                        }
+                    }
                     let join = order
                         .iter()
                         .copied()
                         .find(|j| {
                             !proj.sinks.contains_key(j)
                                 && !exits.iter().any(|(target, _)| target == j)
-                                && yes_reach.contains(j)
-                                && no_reach.contains(j)
+                                && shared.contains(j)
                         })
                         .or(stop);
                     // A one-iteration labeled region expresses a forward exit
@@ -229,31 +239,26 @@ fn structure_lexical_dag(
                     if wrap {
                         child_exits.push((join.unwrap(), label));
                     }
-                    let yes_body = path(
-                        Some(*yes),
-                        join,
-                        proj,
-                        blocks,
-                        order,
-                        seen,
-                        remaining,
-                        &child_exits,
-                    )?;
-                    let no_body = path(
-                        Some(*no),
-                        join,
-                        proj,
-                        blocks,
-                        order,
-                        seen,
-                        remaining,
-                        &child_exits,
-                    )?;
-                    let branch = D::Structured::CondIf(
-                        predicates::cond_atom(*code),
-                        Box::new(yes_body),
-                        Box::new(Some(no_body)),
-                    );
+                    let mut arm_body = |target| {
+                        path(
+                            Some(target), join, proj, blocks, order, seen, remaining, &child_exits,
+                        )
+                    };
+                    let branch = match input {
+                        D::Input::Condition(_, code, yes, no) => D::Structured::CondIf(
+                            predicates::cond_atom(*code),
+                            Box::new(arm_body(*yes)?),
+                            Box::new(Some(arm_body(*no)?)),
+                        ),
+                        D::Input::Variants(_, code, enum_, arms) => D::Structured::Switch(
+                            *code,
+                            *enum_,
+                            arms.iter()
+                                .map(|(tag, target)| Some((*tag, arm_body(*target)?)))
+                                .collect::<Option<_>>()?,
+                        ),
+                        _ => unreachable!(),
+                    };
                     items.push(if wrap && breaks_to(&branch, label) {
                         D::Structured::Loop(
                             label,
@@ -919,6 +924,15 @@ mod execution_tests {
                         .and_then(|s| execute(s, input, mask, flags, trace))
                 }
             }
+            D::Structured::Switch(code, _, arms) => {
+                trace.push(*code);
+                let D::Input::Variants(_, _, _, targets) = &input[&n(*code as usize)] else {
+                    panic!("Switch must evaluate the original variant subject");
+                };
+                let tag = targets[(mask >> 3) as usize % targets.len()].0;
+                let (_, arm) = arms.iter().find(|(variant, _)| *variant == tag).unwrap();
+                execute(arm, input, mask, flags, trace)
+            }
             D::Structured::Jump(_, target) => {
                 trace.push(target.index() as u64);
                 Some(None)
@@ -947,7 +961,14 @@ mod execution_tests {
         )
         .unwrap();
         assert!(missing.is_empty());
-        for mask in 0..8 {
+        let variants = input.values()
+            .filter_map(|i| match i {
+                D::Input::Variants(_, _, _, arms) => Some(arms.len() as u32),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(1);
+        for mask in 0..8 * variants {
             let mut expected = vec![];
             let mut next = Some(n(0));
             while let Some(node) = next {
@@ -956,6 +977,9 @@ mod execution_tests {
                     Some(D::Input::Code(_, _, to)) => *to,
                     Some(D::Input::Condition(_, code, yes, no)) => {
                         Some(if mask & (1 << code) != 0 { *yes } else { *no })
+                    }
+                    Some(D::Input::Variants(_, _, _, arms)) => {
+                        Some(arms[(mask >> 3) as usize % arms.len()].1)
                     }
                     None => None,
                     _ => panic!("Unexpected input"),
@@ -970,6 +994,28 @@ mod execution_tests {
                 assert_eq!(trace, expected, "mask={mask}, initial={initial}");
             }
         }
+    }
+    #[test]
+    fn enum_arms_with_early_returns_reach_the_shared_tail_once() {
+        let enum_ = (move_binary_format::normalized::ModuleId {
+            address: move_core_types::account_address::AccountAddress::ZERO,
+            name: Symbol::from("test"),
+        }, Symbol::from("Subject"));
+        check(BTreeMap::from([
+            (n(0), D::Input::Variants(n(0), 0, enum_, vec![
+                (Symbol::from("First"), n(1)),
+                (Symbol::from("Second"), n(2)),
+                (Symbol::from("Terminal"), n(3)),
+            ])),
+            (n(1), D::Input::Condition(n(1), 1, n(4), n(6))),
+            (n(2), D::Input::Condition(n(2), 2, n(7), n(5))),
+            (n(3), D::Input::Code(n(3), 3, None)),
+            (n(4), D::Input::Code(n(4), 4, None)),
+            (n(5), D::Input::Code(n(5), 5, None)),
+            (n(6), D::Input::Code(n(6), 6, Some(n(8)))),
+            (n(7), D::Input::Code(n(7), 7, Some(n(8)))),
+            (n(8), D::Input::Code(n(8), 8, None)),
+        ]));
     }
     #[test]
     fn lexical_shared_exit_does_not_consume_ancestor_join() {

@@ -609,6 +609,21 @@ mod tests {
     }
 
     #[test]
+    fn enum_acl_early_returns_do_not_leak_variant_guards() {
+        // restriction from mainnet package 0xd556a257…ce3cb5, version 11.
+        let encoded = include_str!("../tests/fixtures/cetus-restriction.mv.base64");
+        let bytes = BASE64.decode(encoded.trim()).unwrap();
+        let (source, verification) = decompile_verified_bytecode(&bytes).unwrap();
+        assert!(verification.audit_warnings.is_empty());
+        let (_, tail) = source.split_once("fun is_blocked(").unwrap();
+        let (body, _) = tail.split_once("\n}").unwrap();
+        assert!(!body.contains("__match"), "{body}");
+        assert!(body.contains("BlockEntity::USER") && body.contains("BlockEntity::POSITION"));
+        assert_eq!(body.matches("acl::has_role(").count(), 4);
+        assert_eq!(body.matches("return true").count(), 2);
+    }
+
+    #[test]
     fn switch_arm_calls_are_not_reemitted_at_the_join() {
         let bytecode = BASE64.decode(BLS_AGGREGATE_MODULE).unwrap();
         let (source, verification) = decompile_verified_bytecode(&bytecode).unwrap();
