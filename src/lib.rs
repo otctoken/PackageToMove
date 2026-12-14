@@ -103,184 +103,7 @@ pub fn decode_graphql_module_response(
     Ok((bytecode, package.linkage))
 }
 
-fn rendered_call_counts(source: &str) -> (usize, usize) {
-    let bytes = source.as_bytes();
-    let mut call_count = 0;
-    let mut generic_call_count = 0;
-    let mut cursor = 0;
-
-    while cursor + 1 < bytes.len() {
-        if bytes[cursor] != b':' || bytes[cursor + 1] != b':' {
-            cursor += 1;
-            continue;
-        }
-
-        let mut end = cursor + 2;
-        let quoted = bytes.get(end) == Some(&b'`');
-        if quoted { end += 1; }
-        let name_start = end;
-        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
-            end += 1;
-        }
-        let name_end = end;
-        if quoted && bytes.get(end) == Some(&b'`') { end += 1; }
-        else if quoted { cursor = end; continue; }
-        if name_end == name_start {
-            cursor += 2;
-            continue;
-        }
-
-        let mut next = end;
-        let mut generic = false;
-        if next < bytes.len() && bytes[next] == b'<' {
-            generic = true;
-            let mut depth = 0usize;
-            while next < bytes.len() {
-                match bytes[next] {
-                    b'<' => depth += 1,
-                    b'>' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            next += 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                next += 1;
-            }
-        }
-        while next < bytes.len() && bytes[next].is_ascii_whitespace() {
-            next += 1;
-        }
-        // VecUnpack(_, 0) is rendered by the decompiler as the source-level
-        // intrinsic `std::vector::destroy_empty(...)`. It is a vector bytecode
-        // instruction, not a Call/CallGeneric instruction, so it must not
-        // inflate ordinary call coverage.
-        let is_empty_vec_unpack = bytes[..cursor].ends_with(b"std::vector")
-            && &bytes[name_start..name_end] == b"destroy_empty";
-        if next < bytes.len() && bytes[next] == b'(' && !is_empty_vec_unpack {
-            call_count += 1;
-            generic_call_count += usize::from(generic);
-        }
-        cursor = end;
-    }
-
-    (call_count, generic_call_count)
-}
-
-fn rendered_write_ref_count(source: &str) -> usize {
-    let bytes = source.as_bytes();
-    let mut count = 0;
-    let mut cursor = 0;
-
-    while cursor < bytes.len() {
-        if bytes[cursor] != b'*' {
-            cursor += 1;
-            continue;
-        }
-
-        let mut next = cursor + 1;
-        while next < bytes.len() && bytes[next].is_ascii_whitespace() {
-            next += 1;
-        }
-
-        if next < bytes.len() && bytes[next] == b'(' {
-            let mut depth = 0usize;
-            while next < bytes.len() {
-                match bytes[next] {
-                    b'(' => depth += 1,
-                    b')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            next += 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                next += 1;
-            }
-        } else {
-            while next < bytes.len()
-                && (bytes[next].is_ascii_alphanumeric()
-                    || matches!(bytes[next], b'_' | b'.' | b'[' | b']'))
-            {
-                next += 1;
-            }
-        }
-
-        while next < bytes.len() && bytes[next].is_ascii_whitespace() {
-            next += 1;
-        }
-        if next < bytes.len() && bytes[next] == b'=' && bytes.get(next + 1).copied() != Some(b'=') {
-            count += 1;
-        }
-        cursor += 1;
-    }
-
-    count
-}
-
-fn rendered_function_sections(source: &str) -> (usize, String) {
-    let source = source
-        .lines()
-        .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let bytes = source.as_bytes();
-    let is_identifier_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
-    let mut function_count = 0;
-    let mut bodies = String::new();
-    let mut cursor = 0;
-
-    while cursor + 3 <= bytes.len() {
-        let Some(relative) = source[cursor..].find("fun") else {
-            break;
-        };
-        let start = cursor + relative;
-        // `fun` can also be an escaped module, field or function identifier.
-        let before_is_identifier = start > 0 && (is_identifier_byte(bytes[start - 1]) || bytes[start - 1] == b'`');
-        let after_is_identifier = start + 3 < bytes.len() && is_identifier_byte(bytes[start + 3]);
-        if before_is_identifier || after_is_identifier {
-            cursor = start + 3;
-            continue;
-        }
-
-        function_count += 1;
-        let mut signature_end = start + 3;
-        while signature_end < bytes.len()
-            && bytes[signature_end] != b'{'
-            && bytes[signature_end] != b';'
-        {
-            signature_end += 1;
-        }
-        if signature_end == bytes.len() || bytes[signature_end] == b';' {
-            cursor = signature_end.saturating_add(1);
-            continue;
-        }
-
-        let body_start = signature_end + 1;
-        let mut depth = 1usize;
-        let mut body_end = body_start;
-        while body_end < bytes.len() && depth > 0 {
-            match bytes[body_end] {
-                b'{' => depth += 1,
-                b'}' => depth -= 1,
-                _ => {}
-            }
-            body_end += 1;
-        }
-        if depth != 0 {
-            break;
-        }
-        bodies.push_str(&source[body_start..body_end - 1]);
-        bodies.push('\n');
-        cursor = body_end;
-    }
-
-    (function_count, bodies)
-}
+mod coverage;
 
 fn inspect_bytecode(
     module: &CompiledModule,
@@ -291,20 +114,12 @@ fn inspect_bytecode(
     let mut abort_count = 0;
     let mut branch_count = 0;
     let mut backward_branch_count = 0;
-    let mut call_count = 0;
     let mut generic_call_count = 0;
     let mut write_ref_count = 0;
-    let mut freeze_ref_count = 0;
-    let mut arithmetic_count = 0;
-    let mut comparison_count = 0;
-    let mut cast_count = 0;
-    let mut empty_vec_unpack_count = 0;
-    let mut unsupported_instruction_count = 0;
+    let mut audit_warnings = coverage::check(module, source, false);
 
     for definition in module.function_defs() {
-        let Some(code) = &definition.code else {
-            continue;
-        };
+        let Some(code) = &definition.code else { continue };
         instruction_count += code.code.len();
         for (offset, instruction) in code.code.iter().enumerate() {
             match instruction {
@@ -315,139 +130,29 @@ fn inspect_bytecode(
                         backward_branch_count += 1;
                     }
                 }
-                Bytecode::Call(_) => call_count += 1,
-                Bytecode::CallGeneric(_) => {
-                    call_count += 1;
-                    generic_call_count += 1;
-                }
+                Bytecode::CallGeneric(_) => generic_call_count += 1,
                 Bytecode::WriteRef => write_ref_count += 1,
-                Bytecode::FreezeRef => freeze_ref_count += 1,
-                Bytecode::Add
-                | Bytecode::Sub
-                | Bytecode::Mul
-                | Bytecode::Div
-                | Bytecode::Mod
-                | Bytecode::Shl
-                | Bytecode::Shr
-                | Bytecode::BitOr
-                | Bytecode::BitAnd
-                | Bytecode::Xor => arithmetic_count += 1,
-                Bytecode::Eq
-                | Bytecode::Neq
-                | Bytecode::Lt
-                | Bytecode::Gt
-                | Bytecode::Le
-                | Bytecode::Ge => comparison_count += 1,
-                Bytecode::CastU8
-                | Bytecode::CastU16
-                | Bytecode::CastU32
-                | Bytecode::CastU64
-                | Bytecode::CastU128
-                | Bytecode::CastU256 => cast_count += 1,
-                Bytecode::VecUnpack(_, count) if *count == 0 => {
-                    empty_vec_unpack_count += 1;
-                }
-                Bytecode::VecUnpack(_, _) => unsupported_instruction_count += 1,
-                Bytecode::MutBorrowGlobalDeprecated(_)
+                Bytecode::VecUnpack(_, 0) => {}
+                Bytecode::VecUnpack(..)
+                | Bytecode::MutBorrowGlobalDeprecated(_)
+                | Bytecode::MutBorrowGlobalGenericDeprecated(_)
                 | Bytecode::ImmBorrowGlobalDeprecated(_)
+                | Bytecode::ImmBorrowGlobalGenericDeprecated(_)
                 | Bytecode::ExistsDeprecated(_)
+                | Bytecode::ExistsGenericDeprecated(_)
                 | Bytecode::MoveFromDeprecated(_)
-                | Bytecode::MoveToDeprecated(_) => unsupported_instruction_count += 1,
+                | Bytecode::MoveFromGenericDeprecated(_)
+                | Bytecode::MoveToDeprecated(_)
+                | Bytecode::MoveToGenericDeprecated(_) => {
+                    let f = module.function_handle_at(definition.function);
+                    audit_warnings.push(format!("{}: unsupported instruction at {offset}: {instruction:?}",
+                        module.identifier_at(f.name)));
+                }
                 _ => {}
             }
         }
     }
 
-    let (rendered_function_count, rendered_bodies) = rendered_function_sections(source);
-    let (rendered_call_count, rendered_generic_call_count) = rendered_call_counts(&rendered_bodies);
-    let rendered_abort_count =
-        rendered_bodies.matches("abort ").count() + rendered_bodies.matches("assert!(").count();
-    let rendered_write_ref_count = rendered_write_ref_count(&rendered_bodies);
-    let rendered_freeze_ref_count = rendered_bodies.matches("freeze(").count();
-    let rendered_arithmetic_count = [
-        " + ", " - ", " * ", " / ", " % ", " << ", " >> ", " | ", " & ", " ^ ",
-    ]
-    .iter()
-    .map(|operator| rendered_bodies.matches(operator).count())
-    .sum::<usize>();
-    let rendered_comparison_count = [" == ", " != ", " < ", " > ", " <= ", " >= "]
-        .iter()
-        .map(|operator| rendered_bodies.matches(operator).count())
-        .sum::<usize>();
-    let rendered_cast_count = [
-        " as u8", " as u16", " as u32", " as u64", " as u128", " as u256",
-    ]
-    .iter()
-    .map(|cast| rendered_bodies.matches(cast).count())
-    .sum::<usize>();
-    let rendered_empty_vec_unpack_count = rendered_bodies
-        .matches("std::vector::destroy_empty")
-        .count();
-
-    let mut audit_warnings = Vec::new();
-    // Names are preserved in Move bytecode. Equal function totals alone would
-    // not catch an omitted function replaced by an unrelated one.
-    let expected_names: std::collections::BTreeSet<String> = module
-        .function_defs()
-        .iter()
-        .map(|f| {
-            module
-                .identifier_at(module.function_handle_at(f.function).name)
-                .to_string()
-        })
-        .collect();
-    let rendered_names: std::collections::BTreeSet<String> = source.lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .filter_map(|line| line.split_once("fun "))
-        .map(|(_, rest)| {
-            rest.trim_start()
-                .trim_start_matches('`')
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect()
-        })
-        .collect();
-    if expected_names != rendered_names {
-        audit_warnings.push(format!("function symbols mismatch: missing {:?}; extra {:?}",
-            expected_names.difference(&rendered_names).collect::<Vec<_>>(),
-            rendered_names.difference(&expected_names).collect::<Vec<_>>()));
-    }
-    let coverage_checks = [
-        (
-            "function",
-            module.function_defs().len(),
-            rendered_function_count,
-        ),
-        ("call", call_count, rendered_call_count),
-        (
-            "generic call",
-            generic_call_count,
-            rendered_generic_call_count,
-        ),
-        ("abort", abort_count, rendered_abort_count),
-        ("WriteRef", write_ref_count, rendered_write_ref_count),
-        ("FreezeRef", freeze_ref_count, rendered_freeze_ref_count),
-        ("arithmetic", arithmetic_count, rendered_arithmetic_count),
-        ("comparison", comparison_count, rendered_comparison_count),
-        ("cast", cast_count, rendered_cast_count),
-        (
-            "VecUnpack(0)",
-            empty_vec_unpack_count,
-            rendered_empty_vec_unpack_count,
-        ),
-    ];
-    for (kind, bytecode_count, source_count) in coverage_checks {
-        if bytecode_count != source_count {
-            audit_warnings.push(format!(
-                "{kind} coverage mismatch: bytecode has {bytecode_count}, source view has {source_count}"
-            ));
-        }
-    }
-    if unsupported_instruction_count > 0 {
-        audit_warnings.push(format!(
-            "{unsupported_instruction_count} deprecated global-storage bytecode instructions are unsupported"
-        ));
-    }
     let control_flow_fully_structured =
         !source.contains("Did not structure and emit blocks") && !source.contains("goto 'label_");
     if !control_flow_fully_structured {
@@ -456,8 +161,7 @@ fn inspect_bytecode(
                 .to_owned(),
         );
     }
-    let known_instruction_coverage =
-        unsupported_instruction_count == 0 && audit_warnings.is_empty();
+    let known_instruction_coverage = audit_warnings.is_empty();
 
     let function_id = |index| {
         let f = module.function_handle_at(index);
@@ -563,7 +267,13 @@ fn decompile_on_worker(bytecode: &[u8]) -> Result<(String, BytecodeVerification,
     let (source, verification) = enforce_audit_policy(source, verification)?;
     let legacy_path = source_path.with_extension("legacy.move");
     let legacy_source = if legacy_path.exists() {
-        Some(fs::read_to_string(legacy_path).map_err(|error| format!("Could not read legacy view: {error}"))?)
+        let legacy = fs::read_to_string(legacy_path)
+            .map_err(|error| format!("Could not read legacy view: {error}"))?;
+        let warnings = coverage::check(&module, &legacy, true);
+        if !warnings.is_empty() {
+            return Err(format!("AUDIT_UNSAFE: legacy view rejected: {}", warnings.join("; ")));
+        }
+        Some(legacy)
     } else { None };
     Ok((source, verification, legacy_source))
 }
@@ -571,6 +281,7 @@ fn decompile_on_worker(bytecode: &[u8]) -> Result<(String, BytecodeVerification,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::coverage::{rendered_call_counts, rendered_function_sections, rendered_write_ref_count};
     use serde_json::json;
 
     const RANGE_MODULE: &[u8] =
@@ -763,6 +474,27 @@ mod tests {
     }
 
     #[test]
+    fn checks_each_call_target_in_its_own_function_and_edition() {
+        let bytes = BASE64.decode(TREASURY_MODULE).unwrap();
+        let module = CompiledModule::deserialize_with_defaults(&bytes).unwrap();
+        let (modern, _, legacy) = decompile_verified_bytecode_views(&bytes).unwrap();
+        for (source, is_legacy) in [(modern, false), (legacy.unwrap(), true)] {
+            let original = rendered_call_counts(&source);
+            let swapped = source.replace("coin::burn<", "coin::mint<");
+            let relocated = source
+                .replace("fun destroy(", "fun temporary(")
+                .replace("fun grant(", "fun destroy(")
+                .replace("fun temporary(", "fun grant(");
+            for changed in [swapped, relocated] {
+                assert_ne!(changed, source);
+                assert_eq!(rendered_call_counts(&changed), original);
+                let warnings = coverage::check(&module, &changed, is_legacy);
+                assert!(warnings.iter().any(|w| w.contains("destroy: call coverage mismatch")), "{warnings:?}");
+            }
+        }
+    }
+
+    #[test]
     fn exact_ac55_has_only_original_modules_and_valid_register_names() {
         let fixture: Value = serde_json::from_str(include_str!("../tests/fixtures/exact-ac55.json")).unwrap();
         let modules = fixture["data"]["object"]["package"]["modules"]["nodes"].as_array().unwrap();
@@ -932,9 +664,14 @@ mod tests {
         assert!(verification.generic_call_count > 0);
         assert!(verification.write_ref_count > 0);
         assert!(source.contains("fun play_internal"));
-        // Conditional aborts must remain visible even when the structurer keeps them as
-        // explicit `if (...) { abort ... }` blocks instead of recovering `assert!`.
-        assert!(source.contains("abort 13836748378316996621u64"));
+        // The recovered assertion must retain the guard, the ordered drops on
+        // the failing path only, and the original u64 error code.
+        let compact = source.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(compact.contains(concat!(
+            "assert!(l3 > 0u64 && l3 <= reg_26, { ",
+            "let _ = l11; let _ = l9; let _ = l0; let _ = l12; let _ = l10; ",
+            "13836748378316996621u64 });"
+        )));
         assert!(source.contains("loop {"));
         assert!(source.contains("*(&mut l14.min_stake) = l1"));
         // The negation may be captured to preserve the original evaluation point.

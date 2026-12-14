@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    ast::Exp,
+    ast::{Exp, UnpackKind},
     refinement::{
         Refine,
         utils::{peek, peek_mut},
@@ -44,12 +44,34 @@ struct ReconstructMatch;
 
 impl Refine for ReconstructMatch {
     fn refine_custom(&mut self, exp: &mut Exp) -> bool {
-        let Exp::Switch(_, _, arms) = exp else {
+        let Exp::Switch(subject, enum_ty, arms) = exp else {
             return false;
         };
-        // Only convert when some arm has fields to lift; pure tag-only switches stay as
-        // `Switch` so we don't churn the node for nothing.
-        if !arms.iter().any(|(v, body)| has_leading_unpack(body, *v)) {
+        // VariantSwitch observes an immutable reference. A matching tag alone
+        // says nothing about the operand of a later unpack. Only lift a direct
+        // read of that same reference here. More complex alias/ownership cases
+        // must go through enum_unpack_patterns, including on later iterations.
+        let Exp::Variable(subject) = peek(subject) else {
+            return false;
+        };
+        let mut found = false;
+        for (variant, body) in arms.iter() {
+            let head = match peek(body) {
+                Exp::Seq(items) => items.first().map(peek),
+                e => Some(e),
+            };
+            if let Some(Exp::UnpackVariant(kind, (ty, tag), _, operand)) = head {
+                if kind != &UnpackKind::ImmRef
+                    || ty.to_string() != enum_ty.to_string()
+                    || tag != variant
+                    || !matches!(peek(operand), Exp::Variable(n) if n == subject)
+                {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        if !found {
             return false;
         }
         exp.map_mut(|e| {
@@ -71,20 +93,6 @@ impl Refine for ReconstructMatch {
 
 // -------------------------------------------------------------------------------------------------
 // Helpers
-
-/// True iff `body` starts (directly, or as the first item of a `Seq`) with an `UnpackVariant`
-/// whose variant tag is `arm_variant`. Looks through `Block` wrappers at both the body and
-/// the first-Seq-element positions, since translation wraps every lowered block.
-fn has_leading_unpack(body: &Exp, arm_variant: Symbol) -> bool {
-    match peek(body) {
-        Exp::UnpackVariant(_, (_, v), _, _) => *v == arm_variant,
-        Exp::Seq(items) => matches!(
-            items.first().map(peek),
-            Some(Exp::UnpackVariant(_, (_, v), _, _)) if *v == arm_variant
-        ),
-        _ => false,
-    }
-}
 
 /// If `body` starts with an `UnpackVariant` of `arm_variant`, remove it and return its field
 /// bindings. The body either becomes the empty `Seq` (when the unpack *was* the whole body)

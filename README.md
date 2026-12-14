@@ -4,9 +4,12 @@
 
 ## 反编译原则
 
+最新实测见 [2026-12-14 主网反编译与逐函数验证](docs/decompiler-audit-2026-12-14.md)。
+报告分别列出规范化指令、限定模型、完整模块和官方源码验证结果，并说明如何复验下载包。
+
 - 链上 `.mv` 字节码和 Bytecode IR 始终是唯一真相；源码视图不是原始源码证明。
 - `/api/decompile` 是 Rust Vercel Function。它自行从 Sui GraphQL `MoveModule.bytes` 获取指定模块，解析并通过官方 Move bytecode verifier 后才反编译，浏览器不能提交任意字节码替换链上输入。
-- 主引擎采用固定 Sui commit 的官方 Rust `move-decompiler`，关闭优化，不经过 AI、LLM 或语义润色。
+- 主引擎基于固定 Sui commit 的 Rust `move-decompiler`，使用本仓库的控制流、求值顺序和源码渲染修复，关闭字节码优化。
 - 反编译尝试重建常量、调用、引用写入、分支、循环和 Abort；覆盖检查是必要条件，不是语义等价证明。已知仍有复杂表达式和历史语言版本无法正确重编译的情况。
 - Rust 服务或覆盖检查失败时，前端拒绝输出完整源码，不会降级到未经同等级验证的反编译结果。
 - 原始变量名、注释、源码排版和编译前已优化掉的表达式不在字节码中，因此不属于可恢复语义。
@@ -23,6 +26,12 @@ Download All 默认选择“新包构建版”，也可选择保留链上地址�
 新包版附依赖 `Published.toml`，验证脚本还会离线生成并检查 `publish-input.json`，
 确保第三方依赖保持已发布身份，不混入主包发布内容。
 “测试命令成功但用例数为零”不代表业务测试通过，构建成功也不证明逻辑等价。
+
+原地址审计版还会统计重编译后原始字节相同的模块。要做逐函数对比，在仓库内运行
+`cargo build --locked --bin compare_project`，然后在解压目录运行
+`node verify.mjs --compare-project <本地比较器路径>`。加上 `--require-exact-bytecode`
+可要求原地址模块集合和完整 `CompiledModule` 都相同。详细结果写入
+`instruction-comparison.json`，依赖链接另用官方工具检查。
 
 涉及 `friend` 与 2024 语法混用时，`sources/` 为明确标注的构建适配副本，
 未改动的审计视图保存在每个模块的 `auditSourceFile` 路径。`verify.mjs` 会
@@ -67,6 +76,7 @@ cargo check --target x86_64-unknown-linux-gnu --bin decompile
 
 ```sh
 cargo build --bin verify_package --bin compare_project
+npm run test:generic-roundtrip
 npm run test:roundtrip
 npm run test:optimizer-roundtrip
 npm run test:math-roundtrip
@@ -75,7 +85,7 @@ cargo test --manifest-path tests/decompiler-engine/Cargo.toml --lib
 
 该回归对 efbfd 主包及普通依赖的 295 个函数逐项检查，输出原始/重编译字节码哈希和
 逐函数指令诊断。已修复引用赋值临时变量内联导致的调用顺序反转。
-当前结果为 210 个规范化指令相同、85 个限定指令模型匹配。
+本轮与其他固定样本的结果见 [主网复验表](docs/decompiler-audit-2026-12-14.md)。
 通用求值顺序保护会保留必要的中间值，防止读取或调用被延后到写入/其他调用之后。
 实验性模型不证明 gas、历史框架实现或新包地址迁移等价，不放宽生产下载准入。
 详见 [56 项差异逐项复核](docs/efbfd-instruction-review.md)。
@@ -111,7 +121,7 @@ Vercel 会从根目录的 `Cargo.toml` 构建 `api/decompile.rs` Rust Function�
 
 ## 数据限制
 
-“6 个未确认”“5/37 完整模块一致”的解释，以及四组真实项目的通用回归范围，见
+旧版测试中“6 个未确认”“5/37 完整模块一致”的解释，以及当时的通用回归范围，见
 [通用适配与验证结果](docs/general-compatibility.md)。规则按语法和字节码应用，不按合约地址放行。
 
 完整验证流程及 MystenLabs 固定版本源码依据见 [逻辑等价与官方源码验证](docs/source-equivalence.md)。

@@ -3,7 +3,7 @@
  * modes and compares ALL original-address functions, without claiming equivalence.
  */
 import assert from 'node:assert/strict';
-import {existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync} from 'node:fs';
 import {dirname, join, resolve} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -26,12 +26,8 @@ const output=process.argv[3]?resolve(process.argv[3]):mkdtempSync(resolve('.rese
 if(process.argv[3])assert(!existsSync(output),'Choose a new output directory');
 mkdirSync(output,{recursive:true});
 const binary=(name:string)=>resolve(process.env.MOVE_CHECKER_BIN_DIR || 'target/debug',name+(process.platform==='win32'?'.exe':''));
-function run(command:string,args:string[],input?:string,shell=false) {
-  const cliArgs=shell && process.platform==='win32'?args.map(arg=>{
-    assert(!/["%!\r\n]/.test(arg),'Unsupported shell expansion character in CLI argument');
-    return '"'+arg+'"';
-  }):args;
-  const result=spawnSync(command,cliArgs,{input,shell,encoding:'utf8',timeout:900000,maxBuffer:64*1024*1024});
+function run(command:string,args:string[],input?:string) {
+  const result=spawnSync(command,args,{input,encoding:'utf8',timeout:900000,maxBuffer:64*1024*1024});
   assert.equal(result.status,0,result.error?.message || result.stderr+result.stdout);
   return result.stdout;
 }
@@ -59,21 +55,28 @@ for(const mode of ['audit','new-package'] as const) {
   for(const [name,text] of Object.entries(files)) {
     const path=join(project,name);mkdirSync(dirname(path),{recursive:true});writeFileSync(path,text);
   }
-  console.log(run(process.execPath,[join(project,'verify.mjs')]));
+  const args = mode === 'audit' ? ['--compare-project', binary('compare_project')] : [];
+  console.log(run(process.execPath,[join(project,'verify.mjs'), ...args]));
   const validation=JSON.parse(readFileSync(join(project,'validation.json'),'utf8'));
   assert.equal(validation.validationPassed,true);
   assert.equal(validation.friendAclPassed,true);
   assert.equal(validation.friendTablesIdentical,true);
   assert.equal(validation.businessTestsVerified,false);
   assert.equal(validation.publishInputGenerated,mode==='new-package');
+  if (mode === 'new-package') {
+    assert.equal(validation.auditBytecode, null);
+    assert.equal(validation.instructionComparison, null);
+  }
 }
 const audit=join(output,'audit');
-run('sui',['move','build','--path',audit,'--build-env',network,'--silence-warnings'],undefined,process.platform==='win32');
-const comparison=spawnSync(binary('compare_project'),[fixturePath,join(audit,'build'),join(output,'instruction-comparison.json')],
-  {encoding:'utf8',timeout:900000,maxBuffer:64*1024*1024});
-writeFileSync(join(output,'instruction-summary.json'),comparison.stdout || '{}');
-assert.equal(comparison.status,0,comparison.error?.message || comparison.stderr+comparison.stdout);
-const summary=JSON.parse(comparison.stdout);
+const validation=JSON.parse(readFileSync(join(audit,'validation.json'),'utf8'));
+const {summary, details, checkerSha256}=validation.instructionComparison;
+assert.equal(checkerSha256,createHash('sha256').update(readFileSync(binary('compare_project'))).digest('hex'));
+assert.equal(summary.rawBytecodeIdenticalModules,validation.auditBytecode.rawBytecodeIdenticalModules);
+assert.equal(summary.moduleSetsMatch,true);
+assert.equal(JSON.parse(readFileSync(join(audit,details),'utf8')).length,summary.functions);
+copyFileSync(join(audit,details),join(output,'instruction-comparison.json'));
+writeFileSync(join(output,'instruction-summary.json'),JSON.stringify(summary,null,2));
 assert.equal(summary.modules,modules.length);
 assert.equal(summary.functions,modules.reduce((n,m)=>n+m.functionCount,0));
 assert.equal(summary.unverifiedBodies,0);

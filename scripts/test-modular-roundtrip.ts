@@ -6,7 +6,7 @@
  * exhaustive-guard reconstruction; this isolated test remains a focused regression.
  */
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -47,9 +47,10 @@ for (const [name, content] of Object.entries(moveProjectFiles('mainnet', [pkg], 
 // entry. The bytecode comparator independently verifies the target's friend ACL.
 writeFileSync(join(output, 'sources', 'compiler_harness.move'), `
 // TEST HARNESS ONLY -- NOT DECOMPILED ON-CHAIN SOURCE.
-module ${p.address}::amm_math;
-public fun compiler_harness() {
-    let _ = ${p.address}::modular_bounds::floor_line(0u128, 0u128, 0u128, 1u128);
+module ${p.address}::amm_math {
+    public fun compiler_harness() {
+        let _ = ${p.address}::modular_bounds::floor_line(0u128, 0u128, 0u128, 1u128);
+    }
 }
 `);
 const isolatedFixture = JSON.parse(fixture);
@@ -66,8 +67,14 @@ run(process.execPath, [join(output, 'verify.mjs')]);
 // Tests use unpublishable bytecode headers. Compare a fresh normal build.
 run('sui', ['move', 'build', '--path', output, '--silence-warnings'], process.platform === 'win32');
 const report = join(output, 'instruction-comparison.json');
+// Scope the isolated test to its single real module. The compiled caller is
+// test code and would correctly fail the full-package module set check.
+const isolatedBuild = join(output, 'isolated-module');
+mkdirSync(isolatedBuild);
+copyFileSync(join(output, 'build', 'Package_' + p.address.slice(2), 'bytecode_modules', 'modular_bounds.mv'),
+  join(isolatedBuild, 'modular_bounds.mv'));
 const summary = JSON.parse(run(resolve(`target/debug/compare_project${process.platform === 'win32' ? '.exe' : ''}`),
-  [isolatedPath, join(output, 'build'), report]).trim());
+  [isolatedPath, isolatedBuild, report]).trim());
 assert.equal(summary.modules, 1);
 assert.equal(summary.functions, 14);
 assert.equal(summary.unverifiedBodies, 0);

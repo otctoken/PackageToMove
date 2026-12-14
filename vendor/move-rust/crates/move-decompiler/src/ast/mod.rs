@@ -34,7 +34,7 @@ pub struct Module {
     pub name: Symbol,
     /// Structs in declaration order. We use `IndexMap` rather than `BTreeMap` because users
     /// expect source-position ordering for types, and bytecode preserves the original order in
-    /// its index map. Functions still use `BTreeMap` (alphabetical) to match prior behavior.
+    /// its index map. The printer looks functions up by name in compiled definition order.
     pub structs: IndexMap<Symbol, Struct>,
     pub enums: IndexMap<Symbol, Enum>,
     pub functions: BTreeMap<Symbol, Function>,

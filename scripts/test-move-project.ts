@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { moveProjectFiles, projectPackages } from "../lib/move-project";
 import type { AnalyzeResult, DecompileMetadata, PackageResult } from "../lib/types";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -84,6 +84,28 @@ assert.equal(fresh[`dependencies/${dep.id}/sources/same_name.move`], sources[`${
 assert.match(fresh[`dependencies/${dep.id}/Move.toml`], /published-at/);
 assert.equal(JSON.parse(fresh["manifest.json"]).publishVerified,false);
 assert.ok(fresh["verify.mjs"].includes("['build','test']"));
+// Invalid comparison modes must fail before invoking Sui or the checker.
+{
+  const directory = mkdtempSync(join(tmpdir(), "move-compare-options-"));
+  try {
+    for (const [project, args, message] of [
+      [files, ["--require-exact-bytecode"], /Provide --compare-project/],
+      [fresh, ["--compare-project", "unused"], /original-address audit export/],
+    ] as const) {
+      for (const file of ["manifest.json", "verify.mjs", "move-acl.mjs"]) {
+        writeFileSync(join(directory, file), project[file]);
+      }
+      const result = spawnSync(process.execPath, [join(directory, "verify.mjs"), ...args], { encoding: "utf8" });
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, message);
+      const validation = JSON.parse(readFileSync(join(directory, "validation.json"), "utf8"));
+      assert.equal(validation.validationPassed, false);
+      assert.deepEqual(validation.steps, []);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
 for (const project of [files,fresh]) {
   for (const [path,content] of Object.entries(project)) {
     if (path.endsWith("Move.toml")) assert.doesNotMatch(content,/rename-from/);

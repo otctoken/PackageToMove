@@ -5,7 +5,10 @@ use move_binary_format::{
     normalized::{Module, RcPool},
 };
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 fn collect(path: &Path, out: &mut BTreeMap<String, (CompiledModule, Vec<u8>)>) {
     for entry in std::fs::read_dir(path).unwrap() {
@@ -72,21 +75,34 @@ fn main() {
     let mut empty_module_metadata_differences = vec![];
     let mut module_bytecode_differences = vec![];
     let mut raw_identical_modules = 0;
+    let mut expected_ids = BTreeSet::new();
+    let mut package_addresses = BTreeSet::new();
     for node in fixture["data"]["object"]["package"]["modules"]["nodes"]
         .as_array()
         .unwrap()
     {
         let bytes = BASE64.decode(node["bytes"].as_str().unwrap()).unwrap();
         let original = CompiledModule::deserialize_with_defaults(&bytes).unwrap();
+        let id = original.self_id();
+        assert_eq!(
+            node["name"].as_str(),
+            Some(id.name().as_str()),
+            "Fixture module name mismatch"
+        );
+        assert!(
+            expected_ids.insert(id.to_string()),
+            "Duplicate fixture module {id}"
+        );
+        package_addresses.insert(*id.address());
         let (rebuilt, rebuilt_bytes) = compiled
-            .get(&original.self_id().to_string())
-            .expect("Missing rebuilt module");
+            .get(&id.to_string())
+            .unwrap_or_else(|| panic!("Missing rebuilt module {id}"));
         move_bytecode_verifier::verify_module_unmetered(&original)
             .expect("Original bytecode verification failed");
         move_bytecode_verifier::verify_module_unmetered(rebuilt)
             .expect("Rebuilt bytecode verification failed");
         // Same module criterion as MystenLabs sui-source-verification/compare.rs
-        // at bf4073918ed33cfa0b09c500658fa116a774bcfd. This is an audit-address
+        // at 9dc25070cf2ed18bcda1ebb095f39708638195a8. This is an audit-address
         // comparison; dependency linkage and original toolchain are separate.
         raw_identical_modules += usize::from(bytes == *rebuilt_bytes);
         if original != *rebuilt {
@@ -127,6 +143,8 @@ fn main() {
                 "Enum layout changed"
             );
         }
+        let original_hash = format!("{:x}", Sha256::digest(&bytes));
+        let rebuilt_hash = format!("{:x}", Sha256::digest(rebuilt_bytes));
         assert_eq!(a.functions.len(), b.functions.len());
         for (name, f) in &a.functions {
             let g = b.functions.get(name).expect("Function removed");
@@ -139,9 +157,9 @@ fn main() {
             assert_eq!(f.parameters, g.parameters, "Parameter types changed");
             assert_eq!(f.return_, g.return_, "Return types changed");
             functions += 1;
-            identical += usize::from(f.equivalent(g));
             {
-                let exact = f.equivalent(g);
+                let exact = sui_scope_rust::body_compare::normalized_identical(f, g);
+                identical += usize::from(exact);
                 let comparison = if exact {
                     sui_scope_rust::body_compare::BodyComparison {
                         status: "normalized-identical",
@@ -153,40 +171,55 @@ fn main() {
                     sui_scope_rust::body_compare::compare(f, g)
                 };
                 matched += usize::from(comparison.status == "matched-under-model");
-                differences.push(serde_json::json!({
+                if args.get(3).is_some() {
+                    differences.push(serde_json::json!({
                     "comparison":comparison,
-                    "originalBytecodeSha256":format!("{:x}",Sha256::digest(&bytes)),
-                    "rebuiltBytecodeSha256":format!("{:x}",Sha256::digest(rebuilt_bytes)),
-                    "module":original.self_id().to_string(), "function":name.to_string(),
+                    "originalBytecodeSha256":original_hash,
+                    "rebuiltBytecodeSha256":rebuilt_hash,
+                    "module":id.to_string(), "function":name.to_string(),
                     "originalLocals":format!("{:?}",f.locals), "rebuiltLocals":format!("{:?}",g.locals),
                     "original":if exact{vec![]}else{f.code().iter().map(|i|format!("{i:?}")).collect::<Vec<_>>()},
                     "rebuilt":if exact{vec![]}else{g.code().iter().map(|i|format!("{i:?}")).collect::<Vec<_>>()}
-                }));
+                    }));
+                }
             }
         }
         modules += 1;
     }
+    assert!(modules > 0, "Empty module fixture");
+    // A build directory also contains framework and other dependencies. Compare
+    // the full module set for each original address represented in the input.
+    let unexpected: Vec<_> = compiled
+        .iter()
+        .filter(|(id, (m, _))| {
+            package_addresses.contains(m.self_id().address()) && !expected_ids.contains(*id)
+        })
+        .map(|(id, _)| id)
+        .collect();
     if let Some(path) = args.get(3) {
         std::fs::write(path, serde_json::to_vec_pretty(&differences).unwrap()).unwrap();
     }
     println!(
         "{}",
         serde_json::json!({"modules":modules,"functions":functions,
-        "interfacesAndLayoutsMatch":true,"normalizedFunctionBodiesIdentical":identical,
+        "moduleSetsMatch":unexpected.is_empty(),"unexpectedRebuiltModules":unexpected,
+        "interfacesAndLayoutsMatch":unexpected.is_empty(),"normalizedFunctionBodiesIdentical":identical,
         "friendTablesIdentical":empty_module_metadata_differences.is_empty(),
-        "exactModuleBytecodeMatch":module_bytecode_differences.is_empty(),
+        "exactModuleBytecodeMatch":unexpected.is_empty() && module_bytecode_differences.is_empty(),
         "exactModuleBytecodeDifferences":module_bytecode_differences,
         "rawBytecodeIdenticalModules":raw_identical_modules,
-        "moduleComparisonCriterion":"CompiledModule equality; MystenLabs/sui bf4073918ed33cfa0b09c500658fa116a774bcfd",
+        "moduleComparisonCriterion":"Module sets and CompiledModule equality at fixture addresses; MystenLabs/sui 9dc25070cf2ed18bcda1ebb095f39708638195a8",
         "linkageVerified":false,
         "emptyModuleMetadataDifferences":empty_module_metadata_differences,
         "additionalBodiesMatchedUnderModel":matched,
         "unverifiedBodies":functions-identical-matched,
         "instructionModel":"paired-instruction-v2-experimental",
-        "instructionModelMatched":functions==identical+matched,
+        "instructionModelMatched":unexpected.is_empty() && functions==identical+matched,
         "semanticEquivalenceProven":false})
     );
-    if functions != identical + matched || !empty_module_metadata_differences.is_empty()
+    if !unexpected.is_empty()
+        || functions != identical + matched
+        || !empty_module_metadata_differences.is_empty()
         || (exact_required && !module_bytecode_differences.is_empty())
     {
         std::process::exit(1)

@@ -713,6 +713,17 @@ pub struct BodyComparison {
     pub paired_states: usize,
     pub reason: String,
 }
+
+/// Upstream normalized equivalence assumes that dependencies already agree on
+/// each callee signature. Here linkage is unverified, so check it explicitly.
+pub fn normalized_identical(a: &Function<RcIdentifier>, b: &Function<RcIdentifier>) -> bool {
+    a.equivalent(b)
+        && a.code().iter().zip(b.code()).all(|(x, y)| match (x, y) {
+            (B::Call(f), B::Call(g)) => f.parameters == g.parameters && f.return_ == g.return_,
+            _ => true,
+        })
+}
+
 /// Both enclosing modules MUST have passed the Move bytecode verifier and their
 /// layouts/ACLs must be compared separately. A match is a restricted diagnostic,
 /// not permission to bypass the production coverage gate.
@@ -1091,6 +1102,21 @@ mod tests {
             enum_reference_module(false, false, true),
             false,
         );
+    }
+
+    #[test]
+    fn decompilation_never_redirects_an_unpack_to_the_switch_subject() {
+        // The switch reads l1, but the tag check and field read are on l0.
+        // Matching variant names do not prove that both inputs have the same tag.
+        let mut m = enum_reference_module(false, false, false);
+        let params = &mut m.signatures[m.function_handles[0].parameters.0 as usize].0;
+        params.push(params[0].clone());
+        m.function_defs[0].code.as_mut().unwrap().code[0] = I::MoveLoc(1);
+        move_bytecode_verifier::verify_module_unmetered(&m).unwrap();
+        let mut bytes = vec![];
+        m.serialize_with_version(m.version, &mut bytes).unwrap();
+        let result = crate::decompile_verified_bytecode(&bytes);
+        assert!(matches!(&result, Err(e) if e.contains("unpack")), "{result:?}");
     }
 
     #[test]
@@ -1637,6 +1663,45 @@ mod tests {
             code: None,
         });
     }
+
+    #[test]
+    fn normalized_comparison_checks_even_discarded_callee_return_types() {
+        let make = |ty| {
+            let mut m = module(vec![], vec![], vec![], vec![I::Ret]);
+            add_void_native(&mut m);
+            m.function_handles[1].return_ = ff::SignatureIndex(m.signatures.len() as u16);
+            m.signatures.push(ff::Signature(vec![ty]));
+            m.function_defs[0].code.as_mut().unwrap().code =
+                vec![I::Call(ff::FunctionHandleIndex(1)), I::Pop, I::Ret];
+            move_bytecode_verifier::verify_module_unmetered(&m).unwrap();
+            m
+        };
+        let (a, b) = (make(T::U64), make(T::U8));
+        let mut pool = RcPool::new();
+        let x = Module::new(&mut pool, &a, true);
+        let y = Module::new(&mut pool, &b, true);
+        let f = x.functions.values().next().unwrap();
+        let g = y.functions.values().next().unwrap();
+        assert!(f.equivalent(g));
+        assert!(!normalized_identical(f, g));
+        assert_eq!(compare(f, g).status, "unverified");
+    }
+
+    #[test]
+    fn rejects_operator_and_cast_substitutions_with_unchanged_totals() {
+        let m = module(
+            vec![T::U64, T::U64], vec![T::U128], vec![],
+            vec![I::MoveLoc(0), I::MoveLoc(1), I::Add, I::CastU128, I::Ret],
+        );
+        let text = source(&m);
+        for (old, new) in [(" + ", " - "), (" as u128", " as u64")] {
+            let changed = text.replace(old, new);
+            assert_ne!(changed, text);
+            assert!(crate::coverage::check(&m, &changed, false).iter()
+                .any(|w| w.contains("operation coverage mismatch")));
+        }
+    }
+
     #[test]
     fn reconstruction_does_not_delay_arithmetic_past_a_void_call() {
         let mut m = module(

@@ -27,7 +27,8 @@ pub fn exp(
     let mut map: BTreeMap<RegId, Out::Exp> = BTreeMap::new();
     let mut seq = Vec::new();
 
-    for instr in block.instructions {
+    let mut instructions = block.instructions.into_iter().peekable();
+    while let Some(instr) = instructions.next() {
         match instr {
             SI::Return(trivs) => {
                 let exps = trivials(&mut map, trivs);
@@ -57,6 +58,17 @@ pub fn exp(
                 match &lhs[..] {
                     [] => {
                         seq.push(call);
+                    }
+                    // A Move call evaluates its arguments left-to-right. The
+                    // final argument is consumed at the very next instruction,
+                    // after all earlier arguments. Keep f(a, g(b)) in stack
+                    // order instead of hoisting g ahead of a field projection.
+                    [reg] if matches!(
+                        instructions.peek(),
+                        Some(SI::AssignReg { rhs: RValue::Call { args, .. }, .. })
+                            if matches!(args.last(), Some(Trivial::Register(last)) if last.name == reg.name)
+                    ) => {
+                        map.insert(reg.name, call);
                     }
                     [reg] => {
                         // Emit at the bytecode evaluation point. Deferring a

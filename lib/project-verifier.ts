@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, readdirSync, rmSync } from 'node:fs';
 import { dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { readMoveAcl, compareFriendAcl } from './move-acl.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
@@ -25,6 +26,7 @@ function digest() {
 const report = {startedAt:new Date().toISOString(), inputSha256:null, buildPassed:false,
   validationPassed:false, friendAclPassed:false,
   friendTablesIdentical:null, friendAclDifferences:[],
+  auditBytecode:null, instructionComparison:null,
   metadataPolicy:'exact',
   testCommandPassed:false, testCount:null, businessTestsVerified:false,
   publishInputGenerated:false,
@@ -32,8 +34,17 @@ const report = {startedAt:new Date().toISOString(), inputSha256:null, buildPasse
 function save() { writeFileSync(join(root,'validation.json'), JSON.stringify(report,null,2)); }
 save(); // Invalidate any previous success before running a new check.
 try {
+  const {values} = parseArgs({options:{
+    'require-exact-metadata':{type:'boolean'},
+    'compare-project':{type:'string'},
+    'require-exact-bytecode':{type:'boolean'},
+  }});
+  const checker = values['compare-project'];
+  const exact = values['require-exact-bytecode'] === true;
+  if (checker === '' || (exact && !checker)) throw new Error('Provide --compare-project <path to compare_project>');
   report.inputSha256 = digest();
   const manifest=JSON.parse(readFileSync(join(root,'manifest.json'),'utf8'));
+  if (checker && manifest.exportMode !== 'audit') throw new Error('Instruction comparison requires an original-address audit export');
   if (manifest.exportMode === 'new-package') rmSync(join(root,'publish-input.json'),{force:true});
   if (!['mainnet','testnet','devnet'].includes(manifest.network)) throw new Error('Invalid build network');
   for (const phase of ['build','test']) {
@@ -53,14 +64,19 @@ try {
           const path=join(dir,e.name);
           if(e.isDirectory()) collect(path);
           else if(e.name.endsWith('.mv')) {
-            const acl=readMoveAcl(readFileSync(path));
+            const bytes=readFileSync(path);
+            const acl=readMoveAcl(bytes);
+            acl.sha256=createHash('sha256').update(bytes).digest('hex');
             const previous=compiled.get(acl.moduleId);
-            if(previous && JSON.stringify(previous.friends)!==JSON.stringify(acl.friends)) throw new Error('Conflicting compiled module identity');
+            if(previous && previous.sha256!==acl.sha256) throw new Error('Conflicting compiled module identity');
             compiled.set(acl.moduleId,acl);
           }
         }
       }
       collect(join(root,'build'));
+      const nodes=[];
+      let functions=0;
+      if(manifest.exportMode==='audit') report.auditBytecode={modules:0,rawBytecodeIdenticalModules:0,differentModules:[]};
       for(const pkg of manifest.packages) for(const mod of pkg.modules) {
         const actual=compiled.get(mod.compiledModuleId);
         if(!actual) throw new Error('Missing compiled module: '+mod.compiledModuleId);
@@ -71,6 +87,16 @@ try {
         if(createHash('sha256').update(bytes).digest('hex')!==mod.verification.bytecodeSha256) throw new Error('Original bytecode hash mismatch');
         const original=readMoveAcl(bytes);
         if(original.moduleId!==pkg.originalId+'::'+mod.name) throw new Error('Original bytecode identity mismatch');
+        if(report.auditBytecode) {
+          if(original.moduleId!==mod.compiledModuleId) throw new Error('Audit module address changed');
+          report.auditBytecode.modules++;
+          if(actual.sha256===mod.verification.bytecodeSha256) report.auditBytecode.rawBytecodeIdenticalModules++;
+          else report.auditBytecode.differentModules.push(original.moduleId);
+          if(checker) {
+            nodes.push({name:mod.name,bytes:bytes.toString('base64')});
+            functions+=mod.verification.functionCount;
+          }
+        }
         const expectedOriginal=mod.expectedCompiledFriends.map(id=>mod.relocated&&id.startsWith('0x'+'0'.repeat(64)+'::') ? pkg.originalId+id.slice(66) : id).sort();
         if(JSON.stringify(original.friends)!==JSON.stringify(expectedOriginal)) throw new Error('Original friend table differs from manifest');
         if(JSON.stringify(actual.friends)!==JSON.stringify(mod.expectedCompiledFriends)) {
@@ -83,6 +109,34 @@ try {
       }
       report.friendTablesIdentical=true;
       report.friendAclPassed=true;
+      // Test builds may replace the normal bytecode with unpublishable headers.
+      // Compare the just-built modules before running any tests.
+      if(report.auditBytecode) console.log('Identical module bytes: '+report.auditBytecode.rawBytecodeIdenticalModules+'/'+report.auditBytecode.modules);
+      if(checker) {
+        const binary=resolve(checker);
+        const checkerSha256=createHash('sha256').update(readFileSync(binary)).digest('hex');
+        const details='instruction-comparison.json';
+        const input='instruction-input.json';
+        writeFileSync(join(root,input),JSON.stringify({data:{object:{package:{modules:{nodes}}}}}));
+        writeFileSync(join(root,details),'[]');
+        const result=spawnSync(binary,[input,'build',details,...(exact?['--require-exact-bytecode']:[])],
+          {cwd:root,encoding:'utf8',timeout:900000,maxBuffer:64*1024*1024});
+        report.steps.push({phase:'compare',exitCode:result.status,error:result.error?.message ?? null});
+        writeFileSync(join(root,'compare.log'),(result.stdout||'')+(result.stderr||''));
+        if(result.error || !result.stdout) throw new Error('Instruction comparison failed; see compare.log');
+        const summary=JSON.parse(result.stdout);
+        report.instructionComparison={checkerSha256,exactRequired:exact,details,summary};
+        if(result.status!==0 || summary.modules!==nodes.length || summary.functions!==functions ||
+           summary.rawBytecodeIdenticalModules!==report.auditBytecode.rawBytecodeIdenticalModules ||
+           summary.moduleSetsMatch!==true || summary.interfacesAndLayoutsMatch!==true ||
+           summary.friendTablesIdentical!==true || summary.instructionModelMatched!==true ||
+           summary.unverifiedBodies!==0 || summary.normalizedFunctionBodiesIdentical+summary.additionalBodiesMatchedUnderModel!==functions ||
+           (exact && summary.exactModuleBytecodeMatch!==true)) {
+          throw new Error('Instruction or module comparison failed; see validation.json and '+details);
+        }
+        console.log('Functions: '+summary.normalizedFunctionBodiesIdentical+' normalized identical, '+
+          summary.additionalBodiesMatchedUnderModel+' matched only under the experimental model.');
+      }
     }
     else {
       report.testCommandPassed = true;

@@ -14,6 +14,9 @@ vendor tree. `move-regex-borrow-graph::tests` and
 `move-package-alt::test_utils` are gated with `cfg(test)` because those omitted
 public test modules are not part of the production dependency graph.
 
-The application configures the upstream decompiler with its default
-non-optimizing bytecode-to-stackless pipeline. No AI or source-rewriting pass
-is applied.
+The application uses the non-optimizing bytecode-to-stackless pipeline.
+The vendored decompiler includes local changes to control-flow reconstruction,
+evaluation order, enum unpacking, lazy assertion arguments, generic constructors,
+definition order and legacy syntax. It preserves literal-first comparisons.
+See [the round-trip report](../../docs/decompiler-audit-2026-12-14.md) for the
+separate Sui CLI revision used to rebuild and check the resulting source.

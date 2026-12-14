@@ -4,7 +4,7 @@ use crate::ast::{self, Datatype, Enum, Exp, Function, Struct, Type, Variant, sou
 
 use move_binary_format::{
     file_format::{AbilitySet, DatatypeTyParameter, Visibility},
-    normalized::Constant,
+    normalized::{Constant, Signature},
 };
 use move_core_types::runtime_value::MoveValue as Value;
 use move_model_2::{model, source_kind::SourceKind, summary};
@@ -259,7 +259,13 @@ fn module_with_edition<S: SourceKind>(
 
         let functions_doc = {
             let mut doc = D::nil();
-            for fun in functions.values() {
+            // The AST map is keyed by name. Replaying the definition table avoids
+            // renumbering functions and the pools populated in declaration order.
+            let definitions = &model_mod.compiled().functions;
+            anyhow::ensure!(definitions.len() == functions.len(), "Function table size changed");
+            for name in definitions.keys() {
+                let fun = functions.get(name)
+                    .ok_or_else(|| anyhow::anyhow!("Missing function {name}"))?;
                 if is_std_vector && fun.is_native {
                     if matches!(fun.name.as_str(), "borrow" | "borrow_mut") {
                         doc = doc.concat(D::text("#[syntax(index)]")).concat(D::line());
@@ -1126,6 +1132,19 @@ fn legacy_vector_call(context: &Context, name: &str, args: &[Exp]) -> Doc {
     D::text(format!("std::vector::{name}")).concat(exp_list(context, args).parens())
 }
 
+// Constructor type arguments live on the bytecode operation, outside the
+// source-level alias pass. Keep nested datatype paths fully qualified here.
+fn instantiated_name(name: Symbol, types: &Signature<Symbol>) -> Doc {
+    let head = identifier_doc(name.as_str());
+    if types.is_empty() {
+        return head;
+    }
+    head.concat(D::angles(D::intersperse(
+        types.iter().map(|ty| type_doc(&Type::from_normalized(ty))),
+        D::text(", "),
+    )))
+}
+
 fn data_op_doc(context: &Context, op: &DataOp, args: &[Exp]) -> Doc {
     fn maybe_parens(context: &Context, e: &Exp) -> Doc {
         match e {
@@ -1181,7 +1200,9 @@ fn data_op_doc(context: &Context, op: &DataOp, args: &[Exp]) -> Doc {
             .concat(D::text("."))
             .concat(identifier_doc(field_ref.field.name.as_str())),
 
-        DataOp::VecPack(_) => D::text("vector[")
+        DataOp::VecPack(element) => D::text("vector")
+            .concat(D::angles(type_doc(&Type::from_normalized(element))))
+            .concat(D::text("["))
             .concat(exp_list(context, args))
             .concat(D::text("]")),
 
@@ -1223,10 +1244,19 @@ fn data_op_doc(context: &Context, op: &DataOp, args: &[Exp]) -> Doc {
             let fields = &variant.variant.fields.0;
             assert!(fields.len() == args.len());
             let enum_name = variant.enum_.name;
-            let variant_name = variant.variant.name;
-            D::text(format!("{}::{}", source_identifier(enum_name.as_str()), source_identifier(variant_name.as_str()))).concat_space(if fields.is_empty() {
-                D::nil()
-            } else {
+            let tag = D::text("::").concat(identifier_doc(variant.variant.name.as_str()));
+            let ty = instantiated_name(enum_name, &variant.instantiation);
+            // Move accepts E<T>::V { ... }, but a fieldless variant is a
+            // bare path. Ascribe its result so a discarded phantom T survives.
+            if fields.is_empty() {
+                let bare = identifier_doc(enum_name.as_str()).concat(tag);
+                return if variant.instantiation.is_empty() {
+                    bare
+                } else {
+                    bare.concat(D::text(": ")).concat(ty).parens()
+                };
+            }
+            ty.concat(tag).concat_space(
                 D::space()
                     .concat(D::intersperse(
                         fields.iter().zip(args.iter()).map(|((name, _ty), e)| {
@@ -1238,14 +1268,14 @@ fn data_op_doc(context: &Context, op: &DataOp, args: &[Exp]) -> Doc {
                     ))
                     .concat(D::space())
                     .braces()
-            })
+            )
         }
 
         DataOp::Pack(struct_) => {
             let fields = &struct_.struct_.fields.0;
             assert!(fields.len() == args.len());
             let struct_name = struct_.struct_.name;
-            identifier_doc(struct_name.as_str()).concat_space(if fields.is_empty() {
+            instantiated_name(struct_name, &struct_.type_arguments).concat_space(if fields.is_empty() {
                 D::nil().braces()
             } else {
                 D::space()
@@ -1363,8 +1393,7 @@ fn primitive_op_doc(context: &Context, op: &PrimitiveOp, args: &[Exp]) -> Doc {
     };
     // Keep the established explicit grouping for short-circuit expressions. Besides being easy
     // to scan, this makes their control-flow boundaries visible in decompiled output.
-    let bool_arg = |e: &Exp| {
-        let doc = exp(context, e);
+    let bool_arg = |e: &Exp, right_child: bool| {
         if matches!(
             e,
             Exp::Primitive {
@@ -1372,15 +1401,15 @@ fn primitive_op_doc(context: &Context, op: &PrimitiveOp, args: &[Exp]) -> Doc {
                 ..
             }
         ) {
-            doc.parens()
+            exp(context, e).parens()
         } else {
-            doc
+            operand_doc(context, op, e, right_child)
         }
     };
     let bool_bin = |lhs: &Exp, sym: &str, rhs: &Exp| {
-        bool_arg(lhs)
+        bool_arg(lhs, false)
             .concat_space(D::text(sym.to_string()))
-            .concat_space(bool_arg(rhs))
+            .concat_space(bool_arg(rhs, true))
     };
     let cast = |ty: &str| {
         let operand = match &args[0] {
@@ -1527,6 +1556,20 @@ mod primitive_op_tests {
         let text = render(&expression);
         assert!(text.contains("a * (if"), "{text}");
         assert!(text.contains("}) / e"), "{text}");
+    }
+
+    #[test]
+    fn short_circuit_preserves_the_control_expression_boundary() {
+        for (op, token) in [(PrimitiveOp::And, "&&"), (PrimitiveOp::Or, "||")] {
+            let cond = Exp::IfElse(
+                Box::new(var("a")),
+                Box::new(var("b")),
+                Box::new(Some(var("c"))),
+            );
+            let e = primitive(op, vec![cond, var("d")]);
+            let text = render(&e);
+            assert!(text.starts_with("(if") && text.ends_with(&format!("}}) {token} d")), "{text}");
+        }
     }
 
     #[test]

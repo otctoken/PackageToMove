@@ -25,7 +25,6 @@ mod recover_asserts;
 mod remove_trailing_continue;
 mod remove_trailing_return;
 mod simplify_if;
-mod simplify_zero_compare;
 mod sink_declare;
 mod strip_loop_labels;
 mod swap_continue_break;
@@ -35,8 +34,21 @@ mod utils;
 
 pub use collect_uses::collect_uses;
 pub use liveness::collect_local_names;
+pub(crate) use recover_asserts::recover_guarded_aborts;
 
 pub type Refinement = fn(&mut Exp) -> bool;
+
+// Standalone variant destructuring cannot be rendered as a Move let binding.
+// Use the exhaustive AST traversal here, before either source view is emitted.
+pub(crate) fn has_unresolved_unpack(code: &mut Exp) -> bool {
+    struct Check;
+    impl Refine for Check {
+        fn refine_custom(&mut self, exp: &mut Exp) -> bool {
+            matches!(exp, Exp::UnpackVariant(..))
+        }
+    }
+    Check.refine(code)
+}
 
 const REFINEMENTS: &[Refinement] = &[
     flatten_seq::refine,
@@ -56,7 +68,8 @@ const REFINEMENTS: &[Refinement] = &[
     remove_trailing_continue::refine,
     remove_trailing_return::refine,
     dedupe_freeze::refine,
-    simplify_zero_compare::refine,
+    // Leave literal-first comparisons in bytecode order. Exchanging operands
+    // changes both their load order and the comparison opcode on rebuild.
     negate_comparison::refine,
     simplify_if::refine,
     bool_if_simplify::refine,

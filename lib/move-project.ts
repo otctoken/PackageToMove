@@ -239,6 +239,17 @@ the expected existing dependencies are included. This does not execute a publish
 Add business tests under tests/. Zero tests do not establish correct behavior.
 Validation results apply only to the hashed local inputs, not future edits.
 
+Original-address exports also report how many rebuilt modules have identical bytes.
+To compare each function before the test build, use the local Rust checker built
+from PackageToMove with cargo build --locked --bin compare_project.
+
+    node verify.mjs --compare-project <path-to-compare_project>
+
+Add --require-exact-bytecode to require the same module sets and CompiledModule
+values at the original addresses. See validation.json and instruction-comparison.json.
+The paired instruction model excludes gas, resource limits and historical dependencies.
+Run Sui source verification separately for publication metadata and dependency linkage.
+
 The download gate checks bytecode verification and source coverage; it is not a
 compiler or a proof of semantic equivalence. Build/test results are not asserted
 by this archive. On-chain bytecode does not contain the author's test-only code.

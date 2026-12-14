@@ -1,6 +1,9 @@
 # 逻辑等价与官方源码验证
 
-## 当前结论（2026-11-03）
+最新测试见 [2026-12-14 主网反编译与逐函数验证](decompiler-audit-2026-12-14.md)。
+下列数字仅记录当时的工具链和实现。
+
+## 历史结论（2026-11-03）
 
 用户提供的 `0x913188180e04b6291c9621b62b893565274c798bb9d07e67c81417d27cf15a6d`
 审计 ZIP 对应 9 个普通包、37 个模块、847 个函数。修复后的审计版和新包版都已实际
@@ -76,7 +79,7 @@
 cargo build --bin verify_package --bin compare_project
 npm run test:authority-build -- .research/authority-build-check
 
-# 逐函数严格比较：此样本当前仍以非零状态退出
+# 逐函数比较，旧版有 6 个函数未确认，2026-12-14 复验已通过限定模型检查
 npm run test:authority-roundtrip -- .research/authority-body-check
 
 # 对导出的 audit 工程逐包运行实际官方验证，默认尝试恢复发布工具链

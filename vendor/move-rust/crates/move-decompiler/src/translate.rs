@@ -36,7 +36,18 @@ pub fn model_with_config<S: SourceKind>(
     // Don't optimize the stackless bytecode: we want to faithfully decompile what the
     // bytecode actually contains.
     let stackless = move_stackless_bytecode_2::from_model(&model, /* optimize */ false)?;
-    let packages = packages(config, &model, stackless);
+    let mut packages = packages(config, &model, stackless);
+    for package in &mut packages {
+        for module in package.modules.values_mut() {
+            for function in module.functions.values_mut() {
+                anyhow::ensure!(
+                    !crate::refinement::has_unresolved_unpack(&mut function.code),
+                    "{}::{}: cannot safely reconstruct enum unpack as a match",
+                    module.name, function.name
+                );
+            }
+        }
+    }
     Ok(Out::Decompiled { model, packages })
 }
 
@@ -300,6 +311,9 @@ fn function<S: SourceKind>(
     strip_untargeted_blocks(&mut code, &targets);
     crate::structuring::hoist_declarations::hoist_declarations(&mut code, param_names);
     crate::refinement::refine(&mut code, &scalar_names);
+    if let Some(compiled) = compiled {
+        crate::refinement::recover_guarded_aborts(&mut code, compiled.code());
+    }
     if config.debug_print.decompiled_code {
         print_heading("refined code");
         println!("{code}");

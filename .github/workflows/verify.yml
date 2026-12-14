@@ -96,6 +96,10 @@ jobs:
           echo "$cli_dir/bin" >> "$GITHUB_PATH"
       - name: Build bytecode regression tools
         run: cargo +1.96.1 build --locked --target x86_64-unknown-linux-gnu --bin verify_package --bin compare_project
+      - name: Preserve generic constructors, argument evaluation and definition order
+        env:
+          MOVE_CHECKER_BIN_DIR: target/x86_64-unknown-linux-gnu/debug
+        run: npm run test:generic-roundtrip -- .research/ci-generics
       - name: Compare all 847 authority functions and validate both exports
         env:
           MOVE_CHECKER_BIN_DIR: target/x86_64-unknown-linux-gnu/debug
@@ -132,6 +136,21 @@ jobs:
         env:
           MOVE_CHECKER_BIN_DIR: target/x86_64-unknown-linux-gnu/debug
         run: npm run test:math-roundtrip -- .research/ci-math
+      - name: Check the downloaded verifier against four Move tests and a strict bytecode mismatch
+        if: matrix.release == 'testnet-v1.84.0'
+        env:
+          MOVE_CHECKER_BIN_DIR: target/x86_64-unknown-linux-gnu/debug
+        run: |
+          npx tsx scripts/test-standalone-roundtrip.ts tests/fixtures/exact-ac55.json .research/ci-ac55
+          audit=.research/ci-ac55/audit
+          cp tests/fixtures/ac55-smoke.move "$audit/tests/"
+          if node "$audit/verify.mjs" --compare-project "$MOVE_CHECKER_BIN_DIR/compare_project" --require-exact-bytecode; then
+            echo "Expected strict verification to fail"
+            exit 1
+          fi
+          node -e "const v=require('./$audit/validation.json'); const s=v.instructionComparison.summary; require('node:assert/strict')(!v.validationPassed && s.instructionModelMatched && s.exactModuleBytecodeMatch === false)"
+          node "$audit/verify.mjs" --compare-project "$MOVE_CHECKER_BIN_DIR/compare_project"
+          node -e "const v=require('./$audit/validation.json'); require('node:assert/strict')(v.validationPassed && v.testCount === 4 && !v.semanticEquivalenceVerified)"
       - name: Reject exact-bytecode certification even when the experimental model matches
         shell: bash
         run: |
