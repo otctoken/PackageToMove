@@ -153,6 +153,20 @@ pub(crate) fn structure(
         let Some(post_dom_node) = post_dom.ipostdom(node) else {
             continue;
         };
+        // A branch returning to its enclosing loop header is a continue,
+        // even when every path in the slice eventually reaches that header.
+        // Folding this slice with silent exits can turn an early continue
+        // into a second, correlated guard after a resource has been moved.
+        // Let the loop structurer retain these edges as explicit transfers.
+        if graph.loop_heads.contains(&post_dom_node)
+            && graph
+                .dom_tree
+                .get(post_dom_node)
+                .all_children()
+                .any(|child| child == node)
+        {
+            continue;
+        }
         let members = collect_slice(&input, node, post_dom_node);
         if members.len() < 2 {
             continue;

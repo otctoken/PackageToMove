@@ -139,14 +139,26 @@ impl State {
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultKind {
+    Value,
+    Reference,
+    MutableReference,
+}
+#[derive(Debug, PartialEq, Eq)]
+enum Effect {
+    Read,
+    Write,
+    Call { mutable_args: Vec<usize> },
+}
 #[derive(Debug)]
 enum Stop {
     Op {
         key: String,
         args: Vec<V>,
         outputs: usize,
-        refs: Vec<bool>,
-        mutates: bool,
+        results: Vec<ResultKind>,
+        effect: Effect,
     },
     Borrow {
         local: usize,
@@ -379,8 +391,8 @@ fn advance(s: &mut State, f: &Function<RcIdentifier>) -> Result<Stop, String> {
                     key: format!("{op:?}"),
                     args: vec![value],
                     outputs: v.variant.fields.0.len(),
-                    refs: vec![true; v.variant.fields.0.len()],
-                    mutates: false,
+                    results: vec![ResultKind::Reference; v.variant.fields.0.len()],
+                    effect: Effect::Read,
                 });
             }
             B::Ret => {
@@ -404,12 +416,25 @@ fn advance(s: &mut State, f: &Function<RcIdentifier>) -> Result<Stop, String> {
                     key: format!("{op:?}"),
                     args: s.args(c.parameters.len())?,
                     outputs: c.return_.len(),
-                    refs: c
+                    results: c
                         .return_
                         .iter()
-                        .map(|t| matches!(**t, Type::Reference(..)))
+                        .map(|t| match **t {
+                            Type::Reference(true, _) => ResultKind::MutableReference,
+                            Type::Reference(false, _) => ResultKind::Reference,
+                            _ => ResultKind::Value,
+                        })
                         .collect(),
-                    mutates: true,
+                    effect: Effect::Call {
+                        mutable_args: c
+                            .parameters
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, t)| {
+                                matches!(**t, Type::Reference(true, _)).then_some(i)
+                            })
+                            .collect(),
+                    },
                 });
             }
             B::Unpack(p) => (1, p.struct_.fields.0.len(), false),
@@ -427,8 +452,8 @@ fn advance(s: &mut State, f: &Function<RcIdentifier>) -> Result<Stop, String> {
                     key: format!("{op:?}"),
                     args,
                     outputs: 0,
-                    refs: vec![],
-                    mutates: false,
+                    results: vec![],
+                    effect: Effect::Read,
                 });
             }
             B::UnpackVariant(p) => (1, p.variant.fields.0.len(), false),
@@ -437,8 +462,8 @@ fn advance(s: &mut State, f: &Function<RcIdentifier>) -> Result<Stop, String> {
                     key: format!("{op:?}"),
                     args: s.args(1)?,
                     outputs: p.variant.fields.0.len(),
-                    refs: vec![true; p.variant.fields.0.len()],
-                    mutates: false,
+                    results: vec![ResultKind::Reference; p.variant.fields.0.len()],
+                    effect: Effect::Read,
                 });
             }
             B::ReadRef => (1, 1, false),
@@ -474,8 +499,15 @@ fn advance(s: &mut State, f: &Function<RcIdentifier>) -> Result<Stop, String> {
             key: format!("{op:?}"),
             args: s.args(inputs)?,
             outputs,
-            refs: vec![matches!(op, B::VecImmBorrow(_) | B::VecMutBorrow(_)); outputs],
-            mutates,
+            results: vec![
+                if matches!(op, B::VecImmBorrow(_) | B::VecMutBorrow(_)) {
+                    ResultKind::Reference
+                } else {
+                    ResultKind::Value
+                };
+                outputs
+            ],
+            effect: if mutates { Effect::Write } else { Effect::Read },
         });
     }
     Err("Administrative instruction budget exceeded".into())
@@ -537,6 +569,42 @@ fn state_key(a: &State, b: &State, symbols: &mut BTreeMap<String, usize>) -> Str
         }
     }
     format!("{parts:?}")
+}
+
+// Widen only live boolean locals at busy pairs of program points. Retaining
+// every combination of saved flags can make a long loop exponential. Use
+// one fresh unknown per DISTINCT value across both machines: agreeing flags
+// remain paired, differing flags never become equal. Their old truth facts
+// no longer apply, so subsequent tests explore both outcomes. This can add
+// paths but never discards one. Keep any reference dependencies intact.
+fn widen_booleans(
+    x: &mut State,
+    y: &mut State,
+    a: &Function<RcIdentifier>,
+    b: &Function<RcIdentifier>,
+    fresh: &mut u32,
+) {
+    let mut ids = BTreeMap::new();
+    for (state, f) in [(x, a), (y, b)] {
+        let types = f.parameters.iter().chain(f.locals.iter());
+        for (slot, ty) in state.locals.iter_mut().zip(types) {
+            let Some(v) = slot else { continue };
+            if !matches!(**ty, Type::Bool) {
+                continue;
+            }
+            let mut reachable = BTreeSet::new();
+            cells(v, &mut reachable);
+            if !reachable.is_empty() {
+                continue;
+            }
+            let id = ids.entry(v.clone()).or_insert_with(|| {
+                let id = *fresh;
+                *fresh += 1;
+                id
+            });
+            *v = V::Atom(*id, vec![]);
+        }
+    }
 }
 
 // Dead compiler temporaries must not keep every loop iteration distinct. A
@@ -677,7 +745,11 @@ fn collect_dead_cells(x: &mut State, y: &mut State) {
     }
 }
 
-fn matching_memory(x: &State, y: &State, values: &[V]) -> Result<BTreeSet<usize>, String> {
+fn matching_memory<'a>(
+    x: &State,
+    y: &State,
+    values: impl IntoIterator<Item = &'a V>,
+) -> Result<BTreeSet<usize>, String> {
     let mut pending = BTreeSet::new();
     for value in values {
         cells(value, &mut pending)
@@ -748,6 +820,10 @@ pub fn compare(a: &Function<RcIdentifier>, b: &Function<RcIdentifier>) -> BodyCo
         let mut fresh = a.parameters.len() as u32;
         let mut locations = BTreeMap::<(usize, usize), usize>::new();
         while let Some((mut x, mut y)) = queue.pop() {
+            const PRECISE_STATES_PER_PAIR: usize = 64;
+            if locations.get(&(x.pc, y.pc)).copied().unwrap_or(0) >= PRECISE_STATES_PER_PAIR {
+                widen_booleans(&mut x, &mut y, a, b, &mut fresh);
+            }
             discard_dead_locals(&mut x, &live_a);
             discard_dead_locals(&mut y, &live_b);
             collect_dead_cells(&mut x, &mut y);
@@ -868,23 +944,33 @@ pub fn compare(a: &Function<RcIdentifier>, b: &Function<RcIdentifier>) -> BodyCo
                         key: k,
                         args: xs,
                         outputs: n,
-                        refs: r,
-                        mutates: m,
+                        results: r,
+                        effect: m,
                     },
                     Stop::Op {
                         key: l,
                         args: ys,
                         outputs: o,
-                        refs: s,
-                        mutates: p,
+                        results: s,
+                        effect: p,
                     },
                 ) if k == l && xs == ys && n == o && r == s && m == p => {
                     // Validate contents before abstracting a callee's effect. Never
                     // erase different local state behind an otherwise equal ref.
                     let deps =
                         matching_memory(&x, &y, &xs).map_err(|e| format!("{e} near {before:?}"))?;
-                    if m {
-                        for c in &deps {
+                    // Move reference_safety::AbstractState::call allows a
+                    // returned &mut to descend only from &mut arguments.
+                    // Read-only inputs still participate in the check above.
+                    let writable = match &m {
+                        Effect::Call { mutable_args } => {
+                            matching_memory(&x, &y, mutable_args.iter().map(|&i| &xs[i]))?
+                        }
+                        Effect::Write => deps.clone(),
+                        Effect::Read => BTreeSet::new(),
+                    };
+                    if m != Effect::Read {
+                        for c in &writable {
                             let v = V::Atom(fresh, vec![]);
                             fresh += 1;
                             x.locals[x.cell_locals[*c]] = Some(v.clone());
@@ -893,13 +979,13 @@ pub fn compare(a: &Function<RcIdentifier>, b: &Function<RcIdentifier>) -> BodyCo
                         x.variants.clear();
                         y.variants.clear();
                     }
-                    for is_ref in r {
+                    for kind in r {
                         let v = V::Atom(
                             fresh,
-                            if is_ref {
-                                deps.iter().copied().collect()
-                            } else {
-                                vec![]
+                            match kind {
+                                ResultKind::Value => vec![],
+                                ResultKind::Reference => deps.iter().copied().collect(),
+                                ResultKind::MutableReference => writable.iter().copied().collect(),
                             },
                         );
                         fresh += 1;
@@ -1352,6 +1438,43 @@ mod tests {
         );
     }
     #[test]
+    fn busy_joins_still_reject_different_flags_and_late_effects() {
+        // The first 128 combinations take the false branch for parameter 0.
+        // Keep all flags live at the join to exercise boolean widening.
+        let make = |first: I, code: u64| {
+            let mut ops = vec![];
+            for i in 0..8 {
+                let start = ops.len() as u16;
+                ops.extend([
+                    I::MoveLoc(i),
+                    I::BrFalse(start + 5),
+                    if i == 0 { first.clone() } else { I::LdTrue },
+                    I::StLoc(i + 8),
+                    I::Branch(start + 7),
+                    I::LdFalse,
+                    I::StLoc(i + 8),
+                ]);
+            }
+            for i in 9..16 {
+                ops.extend([I::MoveLoc(i), I::Pop]);
+            }
+            let end = ops.len() as u16;
+            ops.extend([
+                I::MoveLoc(8),
+                I::BrFalse(end + 4),
+                I::LdU64(code),
+                I::Abort,
+                I::Ret,
+            ]);
+            module(vec![T::Bool; 8], vec![], vec![T::Bool; 8], ops)
+        };
+        let original = make(I::LdTrue, 17);
+        check(original.clone(), original.clone(), true);
+        check(original.clone(), make(I::LdFalse, 17), false);
+        check(original, make(I::LdTrue, 18), false);
+    }
+
+    #[test]
     fn repeated_condition_uses_path_fact_but_reassignment_invalidates_it() {
         let a = module(
             vec![T::Bool],
@@ -1662,6 +1785,50 @@ mod tests {
             acquires_global_resources: vec![],
             code: None,
         });
+    }
+
+    #[test]
+    fn mutable_call_result_cannot_borrow_the_read_only_argument() {
+        let make = |early_move: bool, key: u8| {
+            let mutable = T::MutableReference(Box::new(T::U64));
+            let immutable = T::Reference(Box::new(T::U64));
+            let mut m = module(
+                vec![T::U64; 3],
+                vec![T::U64; 2],
+                vec![mutable.clone(), T::U64],
+                vec![I::MoveLoc(1), I::MoveLoc(0), I::Ret],
+            );
+            add_void_native(&mut m);
+            m.function_handles[1].parameters = ff::SignatureIndex(m.signatures.len() as u16);
+            m.signatures
+                .push(ff::Signature(vec![mutable.clone(), immutable]));
+            m.function_handles[1].return_ = ff::SignatureIndex(m.signatures.len() as u16);
+            m.signatures.push(ff::Signature(vec![mutable]));
+            let mut ops = vec![
+                I::MutBorrowLoc(0),
+                I::ImmBorrowLoc(key),
+                I::Call(ff::FunctionHandleIndex(1)),
+                I::StLoc(3),
+            ];
+            // The read-only key can move before or after reading the result.
+            if early_move {
+                ops.extend([I::MoveLoc(1), I::MoveLoc(3), I::ReadRef]);
+            } else {
+                ops.extend([
+                    I::MoveLoc(3),
+                    I::ReadRef,
+                    I::StLoc(4),
+                    I::MoveLoc(1),
+                    I::MoveLoc(4),
+                ]);
+            }
+            ops.push(I::Ret);
+            m.function_defs[0].code.as_mut().unwrap().code = ops;
+            move_bytecode_verifier::verify_module_unmetered(&m).unwrap();
+            m
+        };
+        check(make(true, 1), make(false, 1), true);
+        check(make(true, 1), make(false, 2), false);
     }
 
     #[test]

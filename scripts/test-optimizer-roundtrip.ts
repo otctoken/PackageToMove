@@ -1,4 +1,4 @@
-/** Real 37-module regression. Requires Sui CLI and the two local Rust binaries.
+/** Full project regression. Requires Sui CLI and the two local Rust binaries.
  * Builds and tests both export modes; never publishes or sends transactions.
  */
 import assert from 'node:assert/strict';

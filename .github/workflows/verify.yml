@@ -96,7 +96,7 @@ jobs:
           echo "$cli_dir/bin" >> "$GITHUB_PATH"
       - name: Build bytecode regression tools
         run: cargo +1.96.1 build --locked --target x86_64-unknown-linux-gnu --bin verify_package --bin compare_project
-      - name: Preserve generic constructors, argument evaluation and definition order
+      - name: Preserve generic constructors, evaluation order and linear loop transfers
         env:
           MOVE_CHECKER_BIN_DIR: target/x86_64-unknown-linux-gnu/debug
         run: npm run test:generic-roundtrip -- .research/ci-generics
@@ -118,6 +118,11 @@ jobs:
         env:
           MOVE_CHECKER_BIN_DIR: target/x86_64-unknown-linux-gnu/debug
         run: npx tsx scripts/test-optimizer-roundtrip.ts --fixture tests/fixtures/nested-match-loop-project.json .research/ci-nested-match-loop
+      - name: Rebuild both trading exports and compare all 1087 functions
+        if: matrix.release == 'testnet-v1.84.0'
+        env:
+          MOVE_CHECKER_BIN_DIR: target/x86_64-unknown-linux-gnu/debug
+        run: npx tsx scripts/test-optimizer-roundtrip.ts --fixture tests/fixtures/trading-order-project.json .research/ci-trading-order
       - name: Compare all 628 events project functions and preserve all friend permissions
         env:
           MOVE_CHECKER_BIN_DIR: target/x86_64-unknown-linux-gnu/debug
