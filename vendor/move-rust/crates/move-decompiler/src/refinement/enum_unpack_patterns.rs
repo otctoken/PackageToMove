@@ -34,6 +34,60 @@ fn discarded(e: &Exp) -> Option<&Exp> {
         _ => None,
     }
 }
+
+// A nested struct pattern can lower to an immutable variant unpack, a
+// sequence of discarded field borrows, then a by-value unpack of the same
+// variant. These projections produce references only. Never treat a field
+// read, a mutable/vector borrow, or a call as a discarded projection.
+fn strip_pattern_projections(body: &mut Vec<Exp>) {
+    let Some(start) = body.iter().position(|s| matches!(s, Exp::UnpackVariant(..))) else {
+        return;
+    };
+    let Exp::UnpackVariant(UnpackKind::ImmRef, _, fields, _) = &body[start] else {
+        return;
+    };
+    let mut refs: BTreeSet<_> = fields.iter().map(|(_, n)| n.clone()).collect();
+    let mut projected = false;
+    for end in start + 1..body.len() {
+        // The caller already checked the subject, enum and tag of every
+        // unpack. Only erase this prefix if no binding can escape it.
+        if matches!(body[end], Exp::UnpackVariant(UnpackKind::Value, ..)) {
+            if projected
+                && body[..start]
+                    .iter()
+                    .chain(&body[end..])
+                    .all(|s| referenced_names(s).is_disjoint(&refs))
+            {
+                body.drain(start + 1..end);
+            }
+            return;
+        }
+        let Exp::LetBind(names, rhs) = &body[end] else {
+            return;
+        };
+        let mut source = peek(rhs);
+        while let Exp::Data {
+            op: DataOp::ImmBorrowField(_),
+            args,
+        } = source
+        {
+            let [base] = args.as_slice() else { return };
+            projected = true;
+            source = peek(base);
+        }
+        let Exp::Variable(base) = source else { return };
+        if !refs.contains(base) {
+            return;
+        }
+        match names.as_slice() {
+            [] => (),
+            [name] if name == "_" => (),
+            [name] if refs.insert(name.clone()) => (),
+            _ => return,
+        }
+    }
+}
+
 fn recover(e: &mut Exp, aliases: &Aliases) -> bool {
     let e = peek_mut(e);
     match e {
@@ -58,7 +112,7 @@ fn recover(e: &mut Exp, aliases: &Aliases) -> bool {
     }
     let Exp::Switch(subject, ty, arms) = e else { return false; };
     let Some(root) = identity(subject, aliases) else { return false; };
-    let bodies: Vec<_> = arms.iter().map(|(_, b)| statements(b)).collect();
+    let mut bodies: Vec<_> = arms.iter().map(|(_, b)| statements(b)).collect();
     let mut selected: Option<(u8, Exp)> = None;
     for ((variant, _), body) in arms.iter().zip(&bodies) {
         for stmt in body {
@@ -80,7 +134,8 @@ fn recover(e: &mut Exp, aliases: &Aliases) -> bool {
     let Some((mode, operand)) = selected else { return false; };
     let mut new_arms = vec![];
     let mut tag_only = vec![];
-    for ((variant, _), body) in arms.iter().zip(&bodies) {
+    for ((variant, _), body) in arms.iter().zip(&mut bodies) {
+        strip_pattern_projections(body);
         let best = body.iter().filter_map(|s| match s {
             Exp::UnpackVariant(k, _, fs, _) => Some((rank(k), fs)), _ => None,
         }).max_by_key(|(r, _)| *r);
@@ -88,7 +143,7 @@ fn recover(e: &mut Exp, aliases: &Aliases) -> bool {
         let mut dead = BTreeSet::new();
         let mut rewritten = vec![];
         let mut value_unpacks = 0;
-        for stmt in body {
+        for stmt in body.iter() {
             if let Exp::UnpackVariant(k, _, fs, _) = stmt {
                 value_unpacks += usize::from(*k == UnpackKind::Value);
                 if value_unpacks > 1 { return false; }
@@ -177,6 +232,7 @@ pub fn refine(e: &mut Exp) -> bool {
 mod tests {
     use super::*;
     use crate::ast::TypeRef;
+    use crate::refinement::has_unresolved_unpack;
     use move_symbol_pool::Symbol;
     fn var(n: &str) -> Exp { Exp::Variable(n.into()) }
     fn unpack(kind: UnpackKind, operand: Exp, binding: &str) -> Exp {
@@ -195,6 +251,95 @@ mod tests {
                 vec![(Symbol::from("Some"), Exp::Seq(arm))]),
         ])
     }
+
+    // Model the compiler's &payload.amount and Pop before moving the payload.
+    fn field(base: Exp, mutable: bool) -> Exp {
+        use move_binary_format::{
+            file_format::AbilitySet,
+            normalized::{Field, FieldRef, Fields, ModuleId, Struct, Type},
+        };
+        use move_core_types::account_address::AccountAddress;
+        use std::rc::Rc;
+        let name = Symbol::from("amount");
+        let field = Rc::new(Field { name, type_: Type::U64 });
+        let projection = Box::new(FieldRef {
+            struct_: Rc::new(Struct {
+                defining_module: ModuleId {
+                    address: AccountAddress::ZERO,
+                    name: Symbol::from("m"),
+                },
+                name: Symbol::from("Payload"),
+                abilities: AbilitySet::EMPTY,
+                type_parameters: vec![],
+                fields: Fields([(name, field.clone())].into_iter().collect()),
+            }),
+            field,
+            instantiation: Rc::default(),
+        });
+        let op = if mutable {
+            DataOp::MutBorrowField(projection)
+        } else {
+            DataOp::ImmBorrowField(projection)
+        };
+        Exp::Data { op, args: vec![base] }
+    }
+
+    fn nested_pattern(subject: &str, projection: Exp) -> Exp {
+        let mut e = fixture(subject, true);
+        let Exp::Seq(seq) = &mut e else { unreachable!() };
+        let Exp::Switch(_, _, arms) = &mut seq[1] else { unreachable!() };
+        let Exp::Seq(arm) = &mut arms[0].1 else { unreachable!() };
+        arm.insert(2, Exp::LetBind(vec![], Box::new(projection)));
+        e
+    }
+
+    #[test]
+    fn nested_pattern_discards_only_unused_immutable_projections() {
+        let mut e = nested_pattern("v", field(var("saved"), false));
+        assert!(refine(&mut e));
+        assert!(!has_unresolved_unpack(&mut e));
+        let Exp::Seq(seq) = &e else { unreachable!() };
+        let Exp::Match(subject, _, arms) = &seq[1] else { unreachable!() };
+        assert!(matches!(&**subject, Exp::Variable(n) if n == "v"));
+        assert_eq!(arms[0].1[0].1, "owned");
+        let Exp::Seq(arm) = &arms[0].2 else { unreachable!() };
+        assert!(matches!(arm.as_slice(), [Exp::Return(_)]));
+    }
+
+    #[test]
+    fn nested_pattern_keeps_reads_mutable_borrows_and_other_operands() {
+        let project = || field(var("saved"), false);
+        let read = Exp::Data { op: DataOp::ReadRef, args: vec![project()] };
+        let call = Exp::Call(
+            crate::ast::CallTarget {
+                module: crate::ast::ModuleRef::Aliased(Symbol::from("m")),
+                function: Symbol::from("use_field"),
+                type_arguments: vec![],
+            },
+            vec![project()],
+        );
+        for mut e in [
+            nested_pattern("v", read),
+            nested_pattern("v", call),
+            nested_pattern("v", field(var("saved"), true)),
+            nested_pattern("v", field(var("unrelated"), false)),
+            nested_pattern("other", project()),
+        ] {
+            assert!(!refine(&mut e));
+            assert!(has_unresolved_unpack(&mut e));
+        }
+    }
+
+    #[test]
+    fn nested_pattern_does_not_remove_an_escaping_alias() {
+        let mut e = nested_pattern("v", field(var("saved"), false));
+        let Exp::Seq(seq) = &mut e else { unreachable!() };
+        let Exp::Switch(_, _, arms) = &mut seq[1] else { unreachable!() };
+        let Exp::Seq(arm) = &mut arms[0].1 else { unreachable!() };
+        *arm.last_mut().unwrap() = Exp::Return(vec![var("saved"), var("owned")]);
+        assert!(!refine(&mut e));
+    }
+
     #[test]
     fn borrowed_tag_and_owned_unpack_become_one_match_without_new_abort() {
         let mut e = fixture("v", false);

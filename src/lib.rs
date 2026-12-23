@@ -320,6 +320,32 @@ mod tests {
     }
 
     #[test]
+    fn nested_struct_patterns_preserve_all_cards_actions() {
+        // Mainnet dependency 0xb669aa12…402c09f0, package version 9.
+        let encoded = include_str!("../tests/fixtures/cards-v9.mv.base64");
+        let bytes = BASE64.decode(encoded.trim()).unwrap();
+        let (source, verification) = decompile_verified_bytecode(&bytes).unwrap();
+        assert_eq!(verification.function_count, 69);
+        assert!(verification.audit_warnings.is_empty());
+        let (_, tail) = source.split_once("fun apply<").unwrap();
+        let (body, _) = tail.split_once("\n}").unwrap();
+        let actions = [
+            "SetCard", "SetParams", "Grant", "Bind", "Resolve", "BuyFromAccount",
+            "BuyWithCoin", "Redeem", "SetMarket", "Settle", "SetFeature", "Gift",
+            "Burn", "Extension",
+        ];
+        assert_eq!(body.matches("Action::").count(), actions.len());
+        for name in actions {
+            assert_eq!(body.matches(&format!("Action::{name} ")).count(), 1, "{name}");
+        }
+        let (_, buy) = body.split_once("Action::BuyWithCoin ").unwrap();
+        let (buy, _) = buy.split_once("Action::Redeem ").unwrap();
+        assert!(buy.contains("let BuyWithCoinArgs {"));
+        assert!(buy.contains("::collect_from_coin<"));
+        assert!(!buy.contains("::collect_from_account<"));
+    }
+
+    #[test]
     fn enum_acl_early_returns_do_not_leak_variant_guards() {
         // restriction from mainnet package 0xd556a257…ce3cb5, version 11.
         let encoded = include_str!("../tests/fixtures/cetus-restriction.mv.base64");
